@@ -102,20 +102,21 @@ class FullComparisonAssets(unittest.TestCase):
         self.assertTrue(groups['outfit'][2,2]) # Resolved conflict remains an actual label.
 
     def test_cache_index_requires_current_code_and_both_model_input_views(self):
-        from unittest import mock
+        from gpt_animeimage_denoise.fusion_pipeline import _code_hash
         from gpt_animeimage_denoise.pipeline import _digest
         cache=self.root/'cache';cache.mkdir()
+        files=['fusion_models.py','fusion_pipeline.py','pipeline.py']
+        current=_code_hash([*files,'devices.py']);old=_code_hash(files)
         wanted=None
-        for number,(code,views) in enumerate((('current',['white','original']),
-                                             ('old',['white','original']),
-                                             ('current',['white']))):
+        for number,(code,views) in enumerate(((current,['white','original']),
+                                             (old,['white','original']),
+                                             (current,['white']))):
             identity={'code':code,'dual_view':True,'see_views':views,
                 'source_sha256':self.case['sha256'],'models':'model-identity'}
             path=cache/('evidence-'+_digest(identity)+'.npz')
             np.savez_compressed(path,metadata=json.dumps({'identity':identity}))
             if number==0:wanted=path
-        with mock.patch.object(self.module,'_code_hash',return_value='current'):
-            indexed=self.module.index_evidence(cache)
+        indexed=self.module.index_evidence(cache)
         self.assertEqual(indexed,{(self.case['sha256'],'model-identity'):[wanted]})
 
     def test_unsupported_projection_and_nonfinite_scores_are_rejected(self):

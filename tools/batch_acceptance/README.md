@@ -1,8 +1,15 @@
-# 批量降噪对比
+# 批量降噪对比工具
 
-在相同人物分区和权重下对比纯 L0 与 Real-ESRGAN＋L0。页面可查看分区、实际权重、全图候选和最终合成结果。
+在**完全一致的人物分区与浮点权重**下对比纯 L0 与 Real-ESRGAN + L0，并生成静态审阅网页，同步查看原图、模型证据、融合分区、实际权重、降噪候选与最终成品。
 
-推理需要 CUDA 和[本地模型](../../docs/models.md)。将样图直接放在 `inputs/` 下，在仓库根目录用 PowerShell 执行。
+## 环境准备
+
+- 推理需要 **CUDA** 与 [本地分区模型](../../docs/models.md)（首次运行按需下载 Real-ESRGAN 权重）。
+- 将待对比样图直接放入仓库根目录的 `inputs/`。
+
+## 运行与生成审阅页面
+
+在仓库根目录 PowerShell 中执行（默认 `--l0 0.0005`、`--downscale 0.6`，完整参数见 `run_comparison --help`）：
 
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
@@ -11,13 +18,15 @@ $py = '.\.venv\Scripts\python.exe'
 Copy-Item .\tools\batch_acceptance\web\* .\outputs\acceptance\
 ```
 
-打开 `outputs/acceptance/index.html`。审阅意见可导出为 JSON。重新导出页面时需保留原图、`native/`（含 `.cache/`）、`trace/` 和批次清单。
+用浏览器打开 `outputs/acceptance/index.html` 审阅并导出意见 JSON。如需重新导出网页，请保留原图、`native/`（含 `.cache/`）、`trace/` 与批次清单；更换样图、参数、代码或模型后请使用新的 `--out` 目录。
 
-默认 `--l0 0.0005`、`--downscale 0.6`。运行 `& $py -m tools.batch_acceptance.run_comparison --help` 查看参数。换样图、参数、代码或模型后，请使用新的输出目录。
+下图为「最终出图」下的咖啡馆例图对比：三栏同步定位，绿色核对条表明两算法共用同一份分区与浮点权重；切至「实际权重」可先检查被改写的像素范围。
 
-## 追加样图
+![批次去噪验收页面：并排显示咖啡馆例图的原图、纯 L0 成品和 ESRGAN 加 L0 成品](../../docs/screenshots/batch-acceptance-final.png)
 
-完成并导出原批次后，可用相同代码、配置和模型追加样图。新结果写到 `extensions/`，最后将新案例并入原网页。
+## 追加样图到已有批次
+
+原批次导出后，可在相同代码、参数与模型下追加样图（写入 `extensions/` 后合并回原网页）：
 
 ```powershell
 & $py -m tools.batch_acceptance.append_comparison --parent .\outputs\acceptance --name additional --inputs .\more\sample.png
@@ -25,9 +34,9 @@ Copy-Item .\tools\batch_acceptance\web\* .\outputs\acceptance\
 & $py -m tools.batch_acceptance.merge_reviews --parent .\outputs\acceptance --extension .\outputs\acceptance\extensions\additional
 ```
 
-## 比较线条保护与渐变恢复
+## 线条保护与渐变恢复消融对比
 
-从网页清单 `manifest.json` 选择一至三个案例 ID，复用已缓存的浮点候选生成对照图。
+从审阅目录 `manifest.json` 选择 1–3 个案例 ID，直接复用缓存的浮点候选生成消融对照图：
 
 ```powershell
 & $py -m tools.batch_acceptance.denoise_ablation --run .\outputs\acceptance --out .\outputs\ablation --ids batch_0001

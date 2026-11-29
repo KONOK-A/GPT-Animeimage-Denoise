@@ -195,7 +195,7 @@ def write_manifest(output_root,cases,*,input_paths=()):
 
 
 def index_evidence(cache_root):
-    expected_code=_code_hash(['fusion_models.py','fusion_pipeline.py','pipeline.py'])
+    expected_code=_code_hash(['fusion_models.py','fusion_pipeline.py','pipeline.py','devices.py'])
     result={}
     for path in sorted(Path(cache_root).glob('evidence-*.npz')):
         with np.load(path,allow_pickle=False) as saved:metadata=json.loads(str(saved['metadata'].item()))
