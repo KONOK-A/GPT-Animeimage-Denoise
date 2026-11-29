@@ -10,7 +10,7 @@ from PIL import Image
 from scipy.ndimage import gaussian_filter
 
 from gpt_animeimage_denoise.filters import blend,gradient_preserving_candidate
-from gpt_animeimage_denoise.fusion_pipeline import _pack,_payload_hash,OUTPUT_FILES
+from gpt_animeimage_denoise.fusion_pipeline import _pack,_payload_hash,BOUNDARY_LINE_FILE,OUTPUT_FILES
 from gpt_animeimage_denoise.pipeline import _digest,_save_rgb,_sha
 
 
@@ -89,6 +89,26 @@ class AcceptanceExport(unittest.TestCase):
             (folder/'suspected_objects.png').unlink()
             (folder/'report.json').write_text(json.dumps(report),encoding='utf-8')
         self.assertEqual(set(self.loaded()),{'l0','esrgan-l0'})
+
+    def test_acceptance_verifies_the_native_contour_line_layer(self):
+        for folder,report,_ in self.inputs.values():
+            report['parameters']['policy']['unknown_resolution']='contour-guided'
+            mask=folder/BOUNDARY_LINE_FILE
+            Image.fromarray(np.zeros(self.weight.shape,bool)).save(mask)
+            report['output_hashes'][BOUNDARY_LINE_FILE]=_sha(mask)
+            (folder/'report.json').write_text(json.dumps(report),encoding='utf-8')
+        pair=self.loaded()
+        self.assertTrue(self.module.validate_pair(pair)['same_masks'])
+        folder,report,_=self.inputs['l0']
+        mask=folder/BOUNDARY_LINE_FILE
+        self.assertIn(mask,pair['l0']['input_paths'])
+        mask.write_bytes(b'invalid PNG')
+        with self.assertRaisesRegex(ValueError,'Native output hash differs: '+BOUNDARY_LINE_FILE):
+            self.loaded()
+        report['parameters']['policy']['unknown_resolution']='edge-guided'
+        (folder/'report.json').write_text(json.dumps(report),encoding='utf-8')
+        with self.assertRaisesRegex(ValueError,'Native output inventory differs'):
+            self.loaded()
 
     def test_exact_float_candidate_and_gaussian_replay_preserve_fractional_values(self):
         folder,report,candidate=self.inputs['esrgan-l0']

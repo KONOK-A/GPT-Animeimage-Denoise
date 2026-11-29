@@ -67,6 +67,18 @@ CPU 运行 ESRGAN 或 APISR 时，GAID 根据系统的可用内存决定超分�
 
 批量使用 `--edits-dir`，每份校正 JSON 需填写对应案例的 `id`。程序按 `id` 配对并核对源图哈希。可用 `batch --manifest` 复用由 `gaid inventory` 生成的 `manifest.json`，固定批次的图片清单和 ID。
 
+### 选择分区策略
+
+`process` 和 `batch` 的默认融合策略为 `edge-guided`。可指定候选策略修复有双侧证据的细缝，并复核被白底参考撤回的衣料。输出报告中的 `component_repair` 分别记录细缝、两类交界和衣饰恢复的像素数。 [候选策略文件](../examples/component-guided.policy.json)
+
+```powershell
+.\.venv\Scripts\gaid.exe process .\image.png --policy .\examples\component-guided.policy.json --out .\outputs\candidate
+```
+
+将 `--policy` 的文件换为 `examples/contour-guided.policy.json`，可使用工作台「按部位精修」的自动轮廓分区策略。报告中的 `boundary_assignment` 记录自动归属和剩余待确认的原因，其中 `tiny_pixels` 统计最多 12 个原图像素的连通小块补齐了多少像素。存在独立墨线保护时，`boundary_line_protection.png` 标出默认保留原图的像素。用户在工作台明确补选这些像素时可覆盖自动保护。 [轮廓分区策略文件](../examples/contour-guided.policy.json)
+
+给 `gaid inventory` 加 `--files-from .\files.txt` 可以只冻结选定原图。该 UTF-8 文件每行是一条相对输入目录的图片路径，清单会记录原图哈希与近重复分组。
+
 ## 整图去噪
 
 给 `process` 或 `batch` 加 `--whole`，即可跳过部位分区和分区模型。默认纯 L0 无需模型权重。选择 ESRGAN 或 APISR 时只需对应的降噪模型。

@@ -501,6 +501,12 @@ def enforce_outfit_reference(regions, policy):
     from_background=reference&(person==0)&~regions['objects']
     restored=from_unknown|from_background
     removed=(person==6)&~reference
+    if policy.get('unknown_resolution') in ('component-guided','contour-guided'):
+        result['_outfit_reference_removed']=regions.get('_outfit_reference_removed',False)|removed
+        # The hard reference itself marks removals as conflicting. Preserve
+        # conflicts that were already present so the later repair can veto them.
+        result['_outfit_reference_removed_conflict']=(
+            regions.get('_outfit_reference_removed_conflict',False)|(removed&regions['conflict']))
     codes=policy.get('source_codes',{})
     result['person_labels'][restored]=6
     result['uncertain'][restored]=False

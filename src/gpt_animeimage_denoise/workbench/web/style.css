@@ -454,6 +454,11 @@ body:is([data-mode="parts"], [data-mode="range"]) .workspace {
   white-space: nowrap;
 }
 .review-actions button svg { width: 15px; height: 15px; }
+.part-review, .part-review-filters, .part-review-nav { display: flex; align-items: center; gap: 3px; }
+.part-review { flex-wrap: wrap; gap: 3px 6px; font-size: 12px; color: var(--quiet); }
+.part-review-label { font-weight: 650; }
+.part-review button { min-height: 27px; padding-inline: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.part-review-nav > button:first-child, .part-review-nav > button:last-child { min-width: 25px; font-size: 17px; line-height: 1; }
 .view-tabs, .zoom-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; }
 .viewbar button, .zoom-tools button { min-height: 29px; white-space: nowrap; font-size: 13px; }
 .viewbar-tools { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; }

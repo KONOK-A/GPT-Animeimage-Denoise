@@ -1,0 +1,154 @@
+{
+  "regions": [
+    {
+      "id": "blue-skirt", "split": "tune", "source_file": "task-mw5qn3e8p0zj7.png",
+      "title": "蓝裙布料", "tags": ["outfit", "blue-skirt"], "xyxy_norm": [0.64, 0.64, 0.76, 0.77],
+      "note": "褶皱内的深浅蓝色都属于裙布。沿原图核对该区域的服饰归属。",
+      "label_polygons": [{"label": 6, "points": [[0.641, 0.641], [0.759, 0.641], [0.759, 0.769], [0.641, 0.769]]}]
+    },
+    {
+      "id": "white-blouse", "split": "tune", "source_file": "task-mw5qn3e8p0zj7.png",
+      "title": "白衫对照", "tags": ["outfit", "white-blouse", "known-correct"], "xyxy_norm": [0.55, 0.32, 0.65, 0.44],
+      "note": "确认白衫及灰色衣褶保持在服饰分类里。",
+      "label_polygons": [{"label": 6, "points": [[0.551, 0.321], [0.649, 0.321], [0.649, 0.439], [0.551, 0.439]]}]
+    },
+    {
+      "id": "basket", "split": "tune", "source_file": "task-mw5qn3e8p0zj7.png",
+      "title": "手提编织篮", "tags": ["external-objects", "basket"], "xyxy_norm": [0.42, 0.90, 0.50, 0.95],
+      "note": "篮筐编织纹属于外物。确认左边缘的丝带折叠处。",
+      "label_polygons": [{"label": 7, "points": [[0.438, 0.9005], [0.499, 0.9005], [0.499, 0.949], [0.427, 0.949], [0.433, 0.925]]}]
+    },
+    {
+      "id": "window-hair-face", "split": "tune", "source_file": "task-mw5qwy0lqjg19.png",
+      "title": "窗前发丝贴脸", "tags": ["face", "hair", "eyes"], "xyxy_norm": [0.49, 0.16, 0.76, 0.34],
+      "note": "重点看额前垂发、贴脸细发和眼睛外缘。"
+    },
+    {
+      "id": "cafe-eyes-mouth", "split": "tune", "source_file": "task-mw5qcbycho3zi.png",
+      "title": "咖啡座的眼睛与嘴", "tags": ["face", "eyes", "mouth", "keep-line"], "xyxy_norm": [0.39, 0.20, 0.70, 0.38],
+      "note": "核对虹膜、上下眼睑和嘴。薄荷绿标记的是建议保留的嘴线，可用保线画笔微调。",
+      "keep_lines": [{"width_norm": 0.0023, "points": [[0.53, 0.330], [0.541, 0.329], [0.557, 0.325], [0.573, 0.320], [0.583, 0.316]]}]
+    },
+    {
+      "id": "fireworks-fan", "split": "tune", "source_file": "task-mw50ct2815jixt.png",
+      "title": "手指、扇面与袖口", "tags": ["skin", "outfit", "external-objects"], "xyxy_norm": [0.48, 0.62, 0.76, 0.88],
+      "note": "把手指、袖边、扇面和扇柄沿接触边界分开。",
+      "label_polygons": [{"label": 7, "points": [[0.503, 0.622], [0.717, 0.622], [0.731, 0.665], [0.737, 0.706], [0.723, 0.722], [0.670, 0.737], [0.641, 0.731], [0.593, 0.710], [0.551, 0.678], [0.523, 0.650]]}]
+    },
+    {
+      "id": "record-headphones", "split": "tune", "source_file": "task-mw5p24t2asam4.png",
+      "title": "耳机与短发", "tags": ["hair", "skin", "external-objects"], "xyxy_norm": [0.28, 0.13, 0.42, 0.42],
+      "note": "核对耳罩、手指和鬓发。耳机是外物。",
+      "label_polygons": [{"label": 7, "points": [[0.345, 0.211], [0.354, 0.180], [0.374, 0.169], [0.391, 0.178], [0.402, 0.210], [0.403, 0.236], [0.395, 0.262], [0.371, 0.267], [0.353, 0.255], [0.349, 0.242], [0.355, 0.219]]}]
+    },
+    {
+      "id": "library-held-book", "split": "tune", "source_file": "task-mw5qfedwl026r.png",
+      "title": "西装与怀中书本", "tags": ["skin", "outfit", "external-objects"], "xyxy_norm": [0.61, 0.70, 0.82, 0.98],
+      "note": "重点核对深色书封、浅色书口、持书的手和棕色外套。",
+      "label_polygons": [{"label": 7, "points": [[0.640, 0.878], [0.664, 0.752], [0.795, 0.777], [0.794, 0.793], [0.752, 0.978], [0.694, 0.950], [0.678, 0.913], [0.656, 0.893]]}]
+    },
+    {
+      "id": "lemon-bottle", "split": "tune", "source_file": "task-mw5s12w21a407k.png",
+      "title": "玻璃瓶与手指", "tags": ["skin", "external-objects"], "xyxy_norm": [0.055, 0.22, 0.31, 0.605],
+      "note": "瓶盖、瓶身和瓶内柠檬图案属于外物。看清手指的遮挡。",
+      "label_polygons": [{"label": 7, "points": [[0.094, 0.239], [0.111, 0.225], [0.156, 0.223], [0.169, 0.244], [0.163, 0.256], [0.218, 0.361], [0.280, 0.548], [0.258, 0.562], [0.173, 0.575], [0.152, 0.549], [0.125, 0.462], [0.156, 0.472], [0.158, 0.450], [0.182, 0.455], [0.185, 0.430], [0.203, 0.423], [0.194, 0.413], [0.143, 0.389], [0.171, 0.373], [0.176, 0.362], [0.153, 0.348], [0.116, 0.344], [0.115, 0.269]]}]
+    },
+    {
+      "id": "sky-broom", "split": "tune", "source_file": "task-mw7itu9j7qa6x.png",
+      "title": "扫帚与飞行斗篷", "tags": ["outfit", "external-objects"], "xyxy_norm": [0.30, 0.54, 0.59, 0.765],
+      "note": "细长扫帚柄在背景和裙摆之间穿过，注意线条两侧的类别。",
+      "label_polygons": [
+        {"label": 7, "points": [[0.311, 0.554], [0.322, 0.561], [0.505, 0.658], [0.501, 0.675], [0.319, 0.594], [0.312, 0.579]]},
+        {"label": 7, "points": [[0.538, 0.672], [0.589, 0.696], [0.589, 0.711], [0.536, 0.687]]}
+      ]
+    },
+    {
+      "id": "reading-book-cuffs", "split": "tune", "source_file": "task-mw7iuk6k94w7j.png",
+      "title": "打开的书与浅色袖口", "tags": ["outfit", "skin", "external-objects"], "xyxy_norm": [0.15, 0.53, 0.54, 0.84],
+      "note": "书页和书封都属外物。对照两侧握书的手和浅色袖口。",
+      "label_polygons": [{"label": 7, "points": [[0.168, 0.558], [0.194, 0.544], [0.225, 0.558], [0.259, 0.583], [0.299, 0.632], [0.348, 0.602], [0.438, 0.592], [0.461, 0.596], [0.472, 0.700], [0.451, 0.711], [0.445, 0.739], [0.455, 0.777], [0.477, 0.797], [0.482, 0.812], [0.329, 0.822], [0.283, 0.788], [0.217, 0.730], [0.203, 0.704], [0.221, 0.680], [0.215, 0.656], [0.193, 0.634]]}]
+    },
+    {
+      "id": "plaid-scarf", "split": "tune", "source_file": "task-mwh6tzel2zncw5.png",
+      "title": "格纹围巾与发尾", "tags": ["outfit", "hair", "known-correct"], "xyxy_norm": [0.16, 0.38, 0.58, 0.69],
+      "note": "核对原本正确的围巾和外套，保留发尾覆盖处的边界。"
+    },
+    {
+      "id": "snow-long-hair", "split": "holdout", "source_file": "task-mw3difd44hqwd.png",
+      "title": "雪中长发与肩部", "tags": ["hair", "outfit", "keep-line"], "xyxy_norm": [0.11, 0.26, 0.47, 0.57],
+      "note": "看分散发丝、白色衣肩和深蓝背景。可标记需要保留的发丝线。"
+    },
+    {
+      "id": "green-eye-fringe", "split": "holdout", "source_file": "task-mw5omecs2hu6p.png",
+      "title": "浅绿额发与眼睑", "tags": ["hair", "face", "eyes", "keep-line"], "xyxy_norm": [0.24, 0.18, 0.68, 0.385],
+      "note": "重点看浅发遮挡眼睛处。核对薄荷绿色的保线建议与眼睑、睫毛的位置。",
+      "keep_lines": [
+        {"width_norm": 0.0028, "points": [[0.300, 0.337], [0.325, 0.318], [0.353, 0.310], [0.379, 0.306], [0.402, 0.312]]},
+        {"width_norm": 0.0028, "points": [[0.526, 0.264], [0.552, 0.246], [0.588, 0.236], [0.634, 0.232]]}
+      ]
+    },
+    {
+      "id": "green-mouth-outline", "split": "holdout", "source_file": "task-mw5omecs2hu6p.png",
+      "title": "微笑与下颌轮廓", "tags": ["face", "mouth", "hair", "keep-line"], "xyxy_norm": [0.38, 0.386, 0.65, 0.555],
+      "note": "核对嘴唇与脸颊归属。薄荷绿色标出了部分唇线。",
+      "keep_lines": [{"width_norm": 0.0024, "points": [[0.480, 0.418], [0.494, 0.414], [0.515, 0.409], [0.542, 0.400], [0.56, 0.396], [0.577, 0.392]]}]
+    },
+    {
+      "id": "cherry-plate", "split": "holdout", "source_file": "task-mw5p1lcs8pa50.png",
+      "title": "樱桃碟、双手与蕾丝袖", "tags": ["skin", "outfit", "external-objects"], "xyxy_norm": [0.43, 0.61, 0.88, 0.78],
+      "note": "樱桃和盘子都属外物。对照两侧手指和白色蕾丝袖边。",
+      "label_polygons": [{"label": 7, "points": [[0.618, 0.667], [0.690, 0.650], [0.741, 0.660], [0.790, 0.660], [0.819, 0.675], [0.818, 0.694], [0.786, 0.705], [0.723, 0.716], [0.655, 0.711], [0.601, 0.697], [0.594, 0.689], [0.621, 0.688]]}]
+    },
+    {
+      "id": "dark-dress-arm", "split": "holdout", "source_file": "task-mw5qcn5hiai9s.png",
+      "title": "手臂与深蓝裙", "tags": ["skin", "outfit", "known-correct"], "xyxy_norm": [0.28, 0.36, 0.72, 0.57],
+      "note": "核对交握的手、手臂和深蓝布；皮肤阴影仍归皮肤。"
+    },
+    {
+      "id": "umbrella-handle", "split": "holdout", "source_file": "task-mw5qkec0o27yr.png",
+      "title": "伞柄穿过衣袖", "tags": ["outfit", "skin", "external-objects"], "xyxy_norm": [0.78, 0.54, 0.94, 0.83],
+      "note": "核对握柄的手和伞柄的白色边缘，尤其是与浅衫重合处。",
+      "label_polygons": [
+        {"label": 7, "points": [[0.843, 0.541], [0.858, 0.541], [0.865, 0.617], [0.848, 0.617]]},
+        {"label": 7, "points": [[0.832, 0.709], [0.863, 0.708], [0.865, 0.748], [0.854, 0.783], [0.833, 0.795], [0.806, 0.792], [0.794, 0.777], [0.791, 0.752], [0.805, 0.738], [0.811, 0.744], [0.808, 0.770], [0.819, 0.777], [0.828, 0.763]]}
+      ]
+    },
+    {
+      "id": "winter-scarf-hand", "split": "holdout", "source_file": "task-mw5r2zd6u8bma.png",
+      "title": "围巾边缘与指尖", "tags": ["skin", "outfit", "keep-line"], "xyxy_norm": [0.32, 0.39, 0.61, 0.65],
+      "note": "关注指尖压住围巾的边界。保留必要的指缝线。"
+    },
+    {
+      "id": "garden-dress-flowers", "split": "holdout", "source_file": "task-mw5r4zykx0is6.png",
+      "title": "绿裙与前景花枝", "tags": ["outfit", "external-objects"], "xyxy_norm": [0.13, 0.50, 0.45, 0.83],
+      "note": "浅色罩衫与绿裙归服饰。遮住裙摆的前景花枝可标为外物，其他背景归背景。"
+    },
+    {
+      "id": "orbit-face-fringe", "split": "holdout", "source_file": "task-mw5rwh3q167zqw.png",
+      "title": "深发与侧脸交界", "tags": ["eyes", "face", "hair", "mouth", "keep-line"], "xyxy_norm": [0.64, 0.18, 0.82, 0.45],
+      "note": "同时核对眼睛、嘴和挡住侧脸的发丝。薄荷绿色标出了部分眼线。",
+      "keep_lines": [
+        {"width_norm": 0.0028, "points": [[0.668, 0.314], [0.677, 0.293], [0.685, 0.285], [0.694, 0.287], [0.699, 0.294]]},
+        {"width_norm": 0.0028, "points": [[0.733, 0.264], [0.749, 0.242], [0.764, 0.238], [0.775, 0.245]]}
+      ]
+    },
+    {
+      "id": "sunset-cassette", "split": "holdout", "source_file": "task-mw5s383s1cj41s.png",
+      "title": "手持磁带与深色边线", "tags": ["skin", "external-objects", "keep-line"], "xyxy_norm": [0.77, 0.28, 0.95, 0.60],
+      "note": "核对磁带、手指与远处背景。留意指腹和磁带交叠的深色轮廓。",
+      "label_polygons": [{"label": 7, "points": [[0.802, 0.418], [0.867, 0.321], [0.914, 0.351], [0.898, 0.391], [0.878, 0.390], [0.866, 0.404], [0.870, 0.418], [0.836, 0.438]]}]
+    },
+    {
+      "id": "night-lantern", "split": "holdout", "source_file": "task-mw7iutmjadma4.png",
+      "title": "灯笼与握灯的手", "tags": ["skin", "outfit", "external-objects"], "xyxy_norm": [0.395, 0.41, 0.635, 0.75],
+      "note": "灯框和发光面属于同一个外物。重点区分手指、灯框和被照亮的袖边。",
+      "label_polygons": [{"label": 7, "points": [[0.401, 0.485], [0.444, 0.441], [0.492, 0.466], [0.500, 0.586], [0.475, 0.594], [0.445, 0.599], [0.417, 0.609]]}]
+    },
+    {
+      "id": "warm-hair-cheek", "split": "holdout", "source_file": "task-mwh7k3v7346w2g.png",
+      "title": "逆光侧脸与碎发", "tags": ["hair", "face", "eyes", "keep-line"], "xyxy_norm": [0.36, 0.22, 0.74, 0.43],
+      "note": "从原图判断被逆光照亮的碎发与皮肤边界。薄荷绿标出了部分眉眼线条。",
+      "keep_lines": [{"width_norm": 0.0018, "points": [[0.450, 0.302], [0.470, 0.290], [0.491, 0.282], [0.510, 0.278], [0.534, 0.276]]}]
+    }
+  ]
+}

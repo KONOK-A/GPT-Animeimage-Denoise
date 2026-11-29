@@ -264,7 +264,7 @@
         <button id="divider" class="divider" type="button" role="slider" aria-label="对比分割位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" hidden><span><svg aria-hidden="true"><use href="#icon-split"/></svg></span></button>
         <div id="overlay-legend" class="overlay-legend" hidden>
           <span id="objects-legend"><i class="dot object"></i>已识别外物</span>
-          <span id="unknown-legend" hidden><i class="hatch-key" aria-hidden="true"></i>待确认 · 默认保留</span>
+          <span id="unknown-legend" hidden><i class="hatch-key" aria-hidden="true"></i><span id="unknown-legend-label">待确认 · 默认保留</span></span>
           <span id="protection-legend"><i class="dot protect"></i>手动保护</span>
           <span id="weight-legend">
             <span id="weight-ramp" class="weight-ramp" role="img" aria-label="处理强度由浅青到蓝紫、玫红逐渐增强" hidden>
@@ -290,6 +290,20 @@
           <button id="pin" type="button" title="把画布上已显示的成品 B 固定为对照 A" disabled>
             <svg id="pin-icon" aria-hidden="true"><use href="#icon-pin"/></svg><span id="pin-label">固定为对照 A</span>
           </button>
+        </div>
+        <div id="part-review" class="part-review" role="group" aria-label="待确认审阅" hidden>
+          <span class="part-review-label">待确认</span>
+          <div class="part-review-filters" role="group" aria-label="待确认范围">
+            <button id="review-focus" type="button" aria-pressed="true" title="只显示重点待确认组">重点</button>
+            <button id="review-all" type="button" aria-pressed="false" title="显示全部待确认组">全部</button>
+          </div>
+          <div id="review-group-nav" class="part-review-nav" role="group" aria-label="待确认组定位" hidden>
+            <button id="review-previous" type="button" aria-label="上一组" title="上一组" disabled>‹</button>
+            <button id="review-locate" type="button">定位</button>
+            <button id="review-next" type="button" aria-label="下一组" title="下一组">›</button>
+          </div>
+          <span id="review-group-status" role="status" hidden></span>
+          <button id="review-retry" class="text-button" type="button" hidden>重试</button>
         </div>
         <div class="zoom-tools" id="zoom-tools" role="group" aria-label="缩放" hidden>
           <button id="zoom-out" type="button" aria-label="缩小" title="缩小（-）" disabled>−</button>

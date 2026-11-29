@@ -38,9 +38,12 @@ _RETIRED_METHODS = {'cugan', 'cugan-l0', 'cugan60', 'cugan60_l0'}
 _FORMATS = {'PNG': '.png', 'JPEG': '.jpg', 'WEBP': '.webp', 'BMP': '.bmp', 'TIFF': '.tif'}
 _DOCUMENT_ID = re.compile(r'[0-9a-f]{64}')
 _CORRECTION_TOKEN = re.compile(r'correction-[0-9a-f]{32}')
-_ANALYSIS_VERSION = 5
+_SUSPECTED_TOKEN = re.compile(r'[0-9]+-[0-9]+-[0-9a-f]{64}')
+_ANALYSIS_VERSION = 6
+_LEGACY_ANALYSIS_VERSION = 5
 _RANGE_EDGE_VERSION = 1
-_SUSPECTED_ASSET = f'suspected-objects-{_ANALYSIS_VERSION}.png'
+_SUSPECTED_TINT = np.array([243, 194, 87], np.uint8)
+_SUSPECTED_OVERLAY_OPACITY = .56
 BACKGROUND_TINT = (56, 151, 188)
 _BACKGROUND_OVERLAY_OPACITY = 100
 _BACKGROUND_HIGHLIGHT_OPACITY = 64
@@ -463,6 +466,8 @@ class Documents:
         self._changes_lock = Lock()
         self._changes_cache = {}
         self._changes_baseline = None
+        self._review_cache = None
+        self._review_image = None
         self._thumbnail_lock = Lock()
         self._thumbnails = OrderedDict()
         self._documents = {}
@@ -554,9 +559,26 @@ class Documents:
         return state
 
     @staticmethod
-    def _analysis_outdated(state):
+    def _analysis_matches(state):
+        return state.get('_analysis_version') == _ANALYSIS_VERSION
+
+    def _should_update_analysis(self, state):
+        return not self._analysis_matches(state) and (self.opener is not None or part_models_present())
+
+    def _analysis_outdated(self, state):
         return (state.get('profile') != 'whole' and state['status'] == 'ready'
-                and state.get('_analysis_version') != _ANALYSIS_VERSION)
+                and self._should_update_analysis(state))
+
+    def _cached_policy(self, state):
+        from .session import _workbench_policy
+
+        if not self._analysis_matches(state) and not part_models_present():
+            from ..fusion import DEFAULT_POLICY
+
+            # The existing analysis is still usable when migration needs models
+            # that are currently unavailable. Reopening after installation upgrades it.
+            return DEFAULT_POLICY
+        return _workbench_policy()
 
     @staticmethod
     def _range_edge_outdated(state):
@@ -698,9 +720,8 @@ class Documents:
                                          downscale=settings['downscale'], on_stage=on_stage,
                                          preloaded_sky=self._take_preloaded_sky())
 
-    @staticmethod
-    def _saved_session(source, root, state):
-        if not state.get('b') or state.get('_analysis_version') != _ANALYSIS_VERSION:
+    def _saved_session(self, source, root, state):
+        if not state.get('b') or self._should_update_analysis(state):
             return None
         from .session import WorkbenchSession
 
@@ -708,7 +729,7 @@ class Documents:
         try:
             saved = WorkbenchSession.from_cache(source, root, state['id'], [state['width'], state['height']],
                                                 method=settings['method'], lam=settings['l0'],
-                                                downscale=settings['downscale'])
+                                                downscale=settings['downscale'], policy=self._cached_policy(state))
         except (OSError, ValueError, KeyError, TypeError, EOFError, BadZipFile):
             return None
         if _sha(source) != state['id']:
@@ -946,6 +967,132 @@ class Documents:
             raise RevisionConflict('请指定选区预览的修订号。')
         return self._selection_asset(self._lookup(doc), revision)
 
+    def _review_state(self, doc, revision):
+        state = self._lookup(doc)
+        self._current(state, revision)
+        if state.get('profile') == 'whole':
+            raise KeyError('整图降噪没有待确认图层。')
+        return state, self._selection_asset(state, revision)
+
+    def _suspected_path(self, doc, rendered, version, *, mask=False):
+        token = rendered.get('suspected_asset')
+        if token is not None:
+            if not isinstance(token, str) or not _SUSPECTED_TOKEN.fullmatch(token):
+                raise ValueError('疑似外物图层标识无效。')
+        else:
+            version = rendered.get('analysis_version', version)
+            token = version if type(version) is int else _ANALYSIS_VERSION
+        prefix = 'suspected-object-mask' if mask else 'suspected-objects'
+        return self.root / doc / f'{prefix}-{token}.png'
+
+    def _review_suspected_objects(self, doc, rendered, version):
+        folder = self.root / doc
+        try:
+            with Image.open(self._suspected_path(doc, rendered, version, mask=True)) as image:
+                return np.array(image) != 0
+        except FileNotFoundError:
+            if 'suspected_asset' in rendered:
+                raise
+            # Legacy drafts might still have the checked analysis mask.
+
+        from ..pipeline import _case_folder
+        from ..preview import _verified_output
+
+        try:
+            with self.cache.lock(wait=False):
+                root = self.cache._path(self.cache._location()['base'])
+                case = _case_folder(_case_folder(root, doc), 'analysis')
+                report = json.loads((case / 'report.json').read_text(encoding='utf-8'))
+                if report['source_sha256'] == doc:
+                    content = _verified_output(case, report, 'suspected_objects.png')
+                else:
+                    content = None
+            if content is not None:
+                with Image.open(content) as image:
+                    return np.array(image.convert('L')) != 0
+        except (OSError, ValueError, KeyError, TypeError, StorageBusy):
+            pass
+
+        # Old drafts may retain only the rendered overlay. At this opacity,
+        # byte rounding preserves an overlaid pixel only if it was already the
+        # tint. Treat that ambiguous color as possible contact for review only.
+        with (Image.open(folder / 'original.png') as original,
+              Image.open(self._suspected_path(doc, rendered, version)) as overlay):
+            rgb = np.asarray(original)[..., :3]
+            changed = np.any(rgb != np.asarray(overlay)[..., :3], axis=-1)
+            return changed | np.all(rgb == _SUSPECTED_TINT, axis=-1)
+
+    def _load_review_groups(self, doc, revision):
+        from ..review_groups import ReviewGroups, build_review_groups
+        from .masks import PART_CODES
+
+        with self._condition:
+            state, rendered = self._review_state(doc, revision)
+            key = (doc, state.get('_source_epoch', 0), state['selection_revision'], state['settings']['strength'])
+            if self._review_cache is not None and self._review_cache[0] == key:
+                return self._review_cache
+        images = rendered.get('images', {})
+        try:
+            if images.get('unknown'):
+                folder = self._render_path(doc, revision)
+                with Image.open(folder / 'labels.png') as image:
+                    labels = np.array(image)
+                objects, unknown = labels == PART_CODES['object'], labels == PART_CODES['unknown']
+                if objects.any():
+                    # Labels display confirmed objects on top of uncertainty.
+                    # The full hatch also records any uncertainty under them.
+                    with Image.open(folder / 'unknown.png') as image:
+                        unknown |= objects & (np.asarray(image.getchannel('A')) != 0)
+                suspected = (self._review_suspected_objects(doc, rendered, state.get('_analysis_version'))
+                             if images.get('suspected_objects') else None)
+                result = build_review_groups(labels, objects, unknown, None, settings=state['settings'],
+                                             suspected_objects=suspected)
+            else:
+                empty = np.broadcast_to(False, (state['height'], state['width']))
+                result = ReviewGroups(0, (), empty)
+        except FileNotFoundError:
+            with self._condition:
+                self._review_state(doc, revision)
+            raise
+        with self._condition:
+            self._review_state(doc, revision)
+            self._review_cache = (key, result)
+            return self._review_cache
+
+    def review_groups(self, doc, revision):
+        key, result = self._load_review_groups(doc, revision)
+        payload = {'revision': revision, 'selection_revision': key[2],
+                   'component_count': result.component_count, 'group_count': result.group_count,
+                   'focus_count': result.focus_count,
+                   'groups': [{'id': group.id, 'bbox': group.bbox, 'pixels': group.pixels,
+                               'priority': group.priority, 'reasons': group.reasons} for group in result.groups]}
+        with self._condition:
+            self._review_state(doc, revision)
+        return payload
+
+    def _unknown_focus_image(self, doc, revision):
+        key, result = self._load_review_groups(doc, revision)
+        with self._condition:
+            state, _ = self._review_state(doc, revision)
+            if self._review_image is not None and self._review_image[0] == key:
+                return self._review_image[1]
+        overlay = Image.new('RGBA', (state['width'], state['height']))
+        if result.focus_count:
+            try:
+                with Image.open(self._render_path(doc, revision) / 'unknown.png') as source:
+                    overlay.paste(source, mask=Image.fromarray(result.focus_mask))
+            except FileNotFoundError:
+                with self._condition:
+                    self._review_state(doc, revision)
+                raise
+        stream = BytesIO()
+        overlay.save(stream, 'PNG', compress_level=1)
+        data = stream.getvalue()
+        with self._condition:
+            self._review_state(doc, revision)
+            self._review_image = (key, data)
+        return data
+
     def _changes_state(self, doc, revision):
         state = self._lookup(doc, upgrade=False)
         self._current(state, revision)
@@ -984,7 +1131,8 @@ class Documents:
                 counts, overlay, result['parts'] = _part_changes_overlay(editor, mask.labels, objects, unknown)
             elif stage == 'range':
                 corrected = SimpleNamespace(rgb=editor.rgb, alpha=editor.alpha, labels=mask.labels,
-                                            objects=objects, unknown=unknown)
+                                            objects=objects, unknown=unknown,
+                                            boundary_line_protection=editor.boundary_line_protection)
                 baseline = _automatic_weight(corrected, settings, lines)
                 counts, overlay = _changes_overlay(editor, baseline, mask, include_parts=False)
             else:
@@ -1021,7 +1169,8 @@ class Documents:
         source = self._source_path(doc, state['_suffix'])
         try:
             with self.cache.using() as workspace:
-                editor = _cached_editor(source, workspace, doc, [state['width'], state['height']])
+                editor = _cached_editor(source, workspace, doc, [state['width'], state['height']],
+                                        policy=self._cached_policy(state))
         except (OSError, ValueError, KeyError, TypeError, EOFError):
             # Custom openers and missing caches still use the verified session
             # path. Only the analysis, if needed, holds the inference lock.
@@ -1043,6 +1192,8 @@ class Documents:
             raise ValueError('只有分区叠加支持隐藏部位。')
         if view == 'parts_overlay' and not download:
             return self._parts_overlay(doc, revision, hidden_parts)
+        if view == 'unknown_focus' and not download:
+            return self._unknown_focus_image(doc, revision)
         if view == 'weight_overlay' and not download:
             with self._condition:
                 self._published_selection(doc, revision)
@@ -1077,9 +1228,7 @@ class Documents:
             if view == 'suspected_objects':
                 if not rendered.get('images', {}).get(view):
                     raise KeyError('此版本没有疑似外物图层。')
-                version = rendered.get('analysis_version', state.get('_analysis_version'))
-                filename = f'suspected-objects-{version}.png' if type(version) is int else _SUSPECTED_ASSET
-                return (self.root / doc / filename).read_bytes()
+                return self._suspected_path(doc, rendered, state.get('_analysis_version')).read_bytes()
             if view == 'unknown' and not rendered.get('images', {}).get(view):
                 raise KeyError('此版本没有待确认图层。')
             if view == 'candidate':
@@ -1237,7 +1386,8 @@ class Documents:
             try:
                 with self.cache.using() as cases:
                     rgb, alpha, icc, candidate = _cached_l0_baseline(
-                        source, cases, doc, [state['width'], state['height']], settings['l0'])
+                        source, cases, doc, [state['width'], state['height']], settings['l0'],
+                        policy=self._cached_policy(state))
             except (OSError, ValueError, KeyError, TypeError, EOFError, BadZipFile):
                 pass  # Missing or invalid analysis caches use the normal verified session path.
             else:
@@ -1514,7 +1664,7 @@ class Documents:
 
     def _drop_resident(self):
         self._resident_id = self._resident_epoch = self._resident = None
-        self._has_suspected_objects = False
+        self._suspected_asset = None
         self._weight_cache = None
         self._selection_key = self._selection_value = None
         self._restored_key = self._restored = None
@@ -1522,14 +1672,20 @@ class Documents:
 
     def _install_resident(self, doc, epoch, session):
         suspected = getattr(session, 'suspected_objects', None)
-        self._has_suspected_objects = suspected is not None and suspected.any()
-        if self._has_suspected_objects:
-            overlay_path = self.root / doc / _SUSPECTED_ASSET
+        self._suspected_asset = None
+        if suspected is not None and suspected.any():
+            digest = hashlib.sha256(suspected.tobytes()).hexdigest()
+            self._suspected_asset = f'{_ANALYSIS_VERSION}-{epoch}-{digest}'
+            rendered = {'suspected_asset': self._suspected_asset}
+            overlay_path = self._suspected_path(doc, rendered, _ANALYSIS_VERSION)
             if not overlay_path.is_file():
                 editor = session.editor
                 rgb = editor.rgb.copy()
-                rgb[suspected] = _overlay(rgb[suspected], np.array([243, 194, 87], np.uint8), .56)
+                rgb[suspected] = _overlay(rgb[suspected], _SUSPECTED_TINT, _SUSPECTED_OVERLAY_OPACITY)
                 _write_atomic(overlay_path, _png(rgb, editor.alpha, session.icc))
+            mask_path = self._suspected_path(doc, rendered, _ANALYSIS_VERSION, mask=True)
+            if not mask_path.is_file():
+                _write_atomic(mask_path, _png(suspected, None, None))
         self._weight_cache = self._make_weight_cache(doc, session.editor)
         self._resident = session
         self._resident_id, self._resident_epoch = doc, epoch
@@ -1659,11 +1815,17 @@ class Documents:
             return
         mask, images = self._prepare_selection(doc, state, session)
         image_views = {name: True for name, available in (
-            ('suspected_objects', self._has_suspected_objects), ('unknown', 'unknown.png' in images),
+            ('suspected_objects', self._suspected_asset is not None), ('unknown', 'unknown.png' in images),
             ('parts_overlay', 'parts.png' not in images), ('weight_overlay', 'weight_overlay.png' in images)) if available}
         rendered = {'revision': revision, 'method': settings['method'], 'selection_revision': state['selection_revision'],
                     'cursor': state['cursor'], 'images': image_views}
-        preview = {**rendered, 'analysis_version': _ANALYSIS_VERSION}
+        if self._suspected_asset is not None:
+            rendered['suspected_asset'] = self._suspected_asset
+        analysis_version = _ANALYSIS_VERSION
+        analysis_policy = getattr(session, 'analysis_policy', None)
+        if analysis_policy and analysis_policy['unknown_resolution'] == 'edge-guided':
+            analysis_version = state.get('_analysis_version', _LEGACY_ANALYSIS_VERSION)
+        preview = {**rendered, 'analysis_version': analysis_version}
         if not self._publish_render(doc, revision, images, {'selection_preview': preview}):
             return
         if not self._prepare_candidate(doc, revision, session, session.editor.rgb, session.editor.alpha, settings):
@@ -1671,7 +1833,7 @@ class Documents:
         result = self._blend_result(session.editor.rgb, mask.weight)
         if result.rgb.nbytes <= _MAX_RETAINED_RESULT_BYTES:
             self._result_cache = (mask.weight, result)
-        publication = {'b': rendered, 'selection_preview': None, '_analysis_version': _ANALYSIS_VERSION,
+        publication = {'b': rendered, 'selection_preview': None, '_analysis_version': analysis_version,
                        '_range_edge_version': _RANGE_EDGE_VERSION,
                        'status': 'ready', 'phase': 'done', 'error': None,
                        'edit_feedback': mask.edit_feedback, 'correction_error': None,

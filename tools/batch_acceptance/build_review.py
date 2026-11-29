@@ -22,7 +22,7 @@ from PIL import Image
 
 from gpt_animeimage_denoise.filters import blend,gradient_preserving_candidate,validate_unit_interval
 from gpt_animeimage_denoise.fusion_evaluation import _review_candidate
-from gpt_animeimage_denoise.fusion_pipeline import OUTPUT_FILES,_payload_hash,_unpack,_validate_evidence
+from gpt_animeimage_denoise.fusion_pipeline import BOUNDARY_LINE_FILE,_case_output_files,_payload_hash,_unpack,_validate_evidence
 from gpt_animeimage_denoise.pipeline import _assert_inputs_safe,_case_folder,_digest,_read_source,_save_rgb,_sha
 from tools.segmentation_review import build_assets as display
 from tools.segmentation_review.build_full_comparison import fusion_groups,index_evidence,project_m2f
@@ -85,10 +85,14 @@ def load_method(folder,source_sha256,rgb,alpha,icc,method):
             or parameters.get('denoiser')!=method):
         raise ValueError('Method report has a different source, method, grid or incomplete status')
     recorded=set(report.get('output_hashes',{}))
-    expected=set(OUTPUT_FILES)
-    if recorded not in (expected,expected-{'suspected_objects.png'}):
+    policy=parameters.get('policy')
+    mode=policy.get('unknown_resolution') if isinstance(policy,dict) else None
+    case_files=_case_output_files('fusion',{'unknown_resolution':mode})
+    expected=set(case_files)
+    contour=BOUNDARY_LINE_FILE in expected
+    if recorded!=expected and (contour or recorded!=expected-{'suspected_objects.png'}):
         raise ValueError('Native output inventory differs')
-    inputs=[path,*[folder/name for name in OUTPUT_FILES if name in recorded]]
+    inputs=[path,*[folder/name for name in case_files if name in recorded]]
     for name,digest in report['output_hashes'].items():
         if not (folder/name).is_file() or _sha(folder/name)!=digest:
             raise ValueError('Native output hash differs: '+name)
@@ -111,6 +115,13 @@ def load_method(folder,source_sha256,rgb,alpha,icc,method):
     if not np.array_equal(unknown,labels==255) or (labels[objects]!=0).any() or weight[objects|unknown].any():
         raise ValueError('Objects, unknown labels or their protection differ')
     if protected.shape!=weight.shape or weight[protected].any():raise ValueError('Protected pixels received processing weight')
+    if contour:
+        with Image.open(folder/BOUNDARY_LINE_FILE) as image:
+            if image.mode!='1' or image.size!=(weight.shape[1],weight.shape[0]):
+                raise ValueError('Boundary line protection must be binary on the original grid')
+            ink=np.array(image)
+        if (ink&(~protected|objects|unknown)).any():
+            raise ValueError('Boundary line pixels must be classified and protected')
     if not report.get('edits') and weight[~np.isin(labels,[1,2,3])].any():
         raise ValueError('Default processing expanded beyond skin, face and hair')
     for part in PARTS:
@@ -143,7 +154,8 @@ def validate_pair(pair):
     if a['report'].get('provenance')!=b['report'].get('provenance'):
         raise ValueError('The methods did not use identical model evidence provenance')
     if not np.array_equal(a['weight'],b['weight']):raise ValueError('The final float weights differ')
-    for name in MASK_FILES:
+    masks=(*MASK_FILES,BOUNDARY_LINE_FILE) if BOUNDARY_LINE_FILE in a['report']['output_hashes'] else MASK_FILES
+    for name in masks:
         # Compare actual bytes as well as recorded hashes: an in-memory report
         # must not hide a changed source file between loading and exporting.
         first_hash=_sha(a['folder']/name);second_hash=_sha(b['folder']/name)

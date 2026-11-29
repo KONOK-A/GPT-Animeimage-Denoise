@@ -1,4 +1,4 @@
-"""Prepare review references, calibrate dev policies, evaluate frozen holdout."""
+"""Prepare review references, calibrate policies, and compare frozen predictions."""
 import argparse
 import json
 from pathlib import Path
@@ -27,7 +27,24 @@ def main(argv=None):
     evaluate.add_argument('--candidate', type=Path, required=True)
     evaluate.add_argument('--policy', type=Path, required=True)
     evaluate.add_argument('--out', type=Path, required=True)
+    comparison = commands.add_parser('compare-fusion', help='Compare two unedited fusion runs')
+    comparison.add_argument('--manifest', type=Path, required=True)
+    comparison.add_argument('--baseline', type=Path, required=True)
+    comparison.add_argument('--candidate', type=Path, required=True)
+    comparison.add_argument('--out', type=Path, required=True)
+    comparison.add_argument('--review', type=Path, help='Approved original-grid ROI reference manifest')
+    comparison.add_argument('--split', choices=['tune', 'holdout'], help='Limit the comparison to one dataset split')
     args = parser.parse_args(argv)
+
+    if args.command == 'compare-fusion':
+        from .fusion_comparison import compare_fusion
+
+        result = compare_fusion(args.manifest, args.baseline, args.candidate, output=args.out,
+                                review=args.review, split=args.split)
+        gates = {key: result[key]['gate'] for key in ('symptoms', 'holdout_quality', 'tune_anchors', 'release_evidence')}
+        print(json.dumps({**gates, 'default_switch': result['default_switch'],
+                          'output': str(args.out)}, ensure_ascii=False))
+        return 2 if any(gate['status'] == 'failed' for gate in gates.values()) else 0
 
     from .fusion_evaluation import (calibrate_policies, evaluate_release, load_reviewed_cases,
                                    prepare_review, render_denoise_review, review_input_paths,

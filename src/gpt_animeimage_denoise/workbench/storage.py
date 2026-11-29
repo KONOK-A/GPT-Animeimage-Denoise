@@ -88,7 +88,8 @@ _DEFAULT_PROFILES = ('auto', 'whole', 'fusion', 'ask')
 class Preferences:
     def __init__(self, defaults, validate):
         self.validate = validate
-        self.initial = {'defaults': defaults, 'default_profile': 'auto', 'export_dir': '', 'cache_dir': '', 'theme': 'system',
+        self.initial = {'defaults': defaults, 'default_profile': 'auto',
+                        'export_dir': '', 'cache_dir': '', 'theme': 'system',
                         'remember_brush': False, 'brush_radius': 24, 'brush_feather': 0,
                         'exit_on_close': False}
         configured = os.environ.get('GAID_WORKBENCH_SETTINGS')
@@ -269,9 +270,9 @@ class CaseCache:
 
     @staticmethod
     def _case_files(case, root):
-        from ..fusion_pipeline import OUTPUT_FILES
+        from ..fusion_pipeline import BOUNDARY_LINE_FILE, OUTPUT_FILES
 
-        for name in (*OUTPUT_FILES, 'report.json', 'report.json.tmp', 'regions.json.tmp'):
+        for name in (*OUTPUT_FILES, BOUNDARY_LINE_FILE, 'report.json', 'report.json.tmp', 'regions.json.tmp'):
             path = case / 'analysis' / name
             _check_tree(path, root)
             if path.is_file():
@@ -287,7 +288,7 @@ class CaseCache:
 
     @staticmethod
     def _intermediates(case, files, *, verify=False):
-        from ..fusion_pipeline import WORKBENCH_FILES
+        from ..fusion_pipeline import BOUNDARY_LINE_FILE, WORKBENCH_FILES
         from ..pipeline import _digest, _sha
 
         analysis = case / 'analysis'
@@ -304,7 +305,7 @@ class CaseCache:
                     or stage not in ('l0', 'candidate') or identity['source_sha256'] != case.name):
                 return set()
             required = {'person_labels.png', 'unknown.png', 'objects.png'}
-            grid = {analysis / name: hashes[name] for name in (*WORKBENCH_FILES, 'original.png')
+            grid = {analysis / name: hashes[name] for name in (*WORKBENCH_FILES, 'original.png', BOUNDARY_LINE_FILE)
                     if name in required or name in hashes}
             candidate = case / '.cache' / (stage + '-' + _digest(identity) + '.npz')
             keep = {report_path, candidate, *grid}

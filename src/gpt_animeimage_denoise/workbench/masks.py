@@ -45,6 +45,7 @@ class Selection:
     legacy_parts_overlay: bool = True
     legacy_semantic_masks: tuple[np.ndarray, np.ndarray] | None = None
     adaptive_range: bool = False
+    boundary_line_allow: np.ndarray | None = None
 
 
 def _join_edge_widths(selected, widths, default_width):
@@ -312,6 +313,9 @@ class _Geometry:
 
     def marked(self, tile):
         return self.hard[tile] != 0 if self.alpha is None else self.alpha[tile] > 0
+
+    def included(self, tile):
+        return self.hard[tile] > 0 if self.include is None else self.include[tile]
 
     def paint(self, tile, hits, direction, brush=None, *, edge_width=None):
         amount = brush[hits] if brush is not None else None
@@ -686,6 +690,8 @@ def render_selection(editor, settings, edits, cursor, *, correction=None, object
                 hits = already_writable
             if index == cursor:
                 selected_before = (geometry.coverage(labels[tile], auto_labels, tile) >= 1) & already_writable
+                if editor.boundary_line_protection is not None:
+                    selected_before &= ~editor.boundary_line_protection[tile] | (geometry.included(tile) == 1)
                 writable = int(np.count_nonzero(hits))
                 changed = writable - int(np.count_nonzero(selected_before))
                 edit_feedback = {'tool': tool, 'changed_pixels': changed,
@@ -751,6 +757,16 @@ def render_selection(editor, settings, edits, cursor, *, correction=None, object
     weight *= _region_factor(labels, selected, active, strengths, scale)
     weight *= 1 - protection
     weight[weight < 1 / 255] = 0
+    line_allow = None
+    partial_line_allow = False
+    if editor.boundary_line_protection is not None:
+        lines = editor.boundary_line_protection & selected
+        included = geometry.included(...)
+        line_allow = lines & (included > 0)
+        partial_line_allow = bool((included[line_allow] < 1).any())
+        # The final range fraction is applied after local mixing. Remove only
+        # the automatic share here so a feathered manual include keeps its opacity.
+        weight[lines] *= included[lines] / fraction[lines]
     has_local_mix = False
     if mix_alpha is not None:
         mixed = selected & (mix_alpha > 0)
@@ -766,8 +782,9 @@ def render_selection(editor, settings, edits, cursor, *, correction=None, object
         weight *= fraction
     adaptive_range = edge_widths is not None and bool(((edge_widths < geometry.default_edge) & selected).any())
     return Selection(weight, labels, objects, unknown, protection, selected, edit_feedback,
-                     has_local_mix, unclassified is not None and bool((unclassified & selected).any()), fractional,
-                     not staged, legacy_semantic_masks, adaptive_range)
+                     has_local_mix, unclassified is not None and bool((unclassified & selected).any()),
+                     fractional or partial_line_allow, not staged, legacy_semantic_masks, adaptive_range,
+                     line_allow)
 
 
 def binary_corrections(editor, selection, settings):
@@ -796,8 +813,13 @@ def binary_corrections(editor, selection, settings):
     if editor.alpha is not None:
         default &= editor.alpha != 0
     removed_objects = editor.objects & ~selection.objects
+    allow = selection.selected & (~default | removed_objects)
+    if editor.boundary_line_protection is not None:
+        allow &= ~editor.boundary_line_protection
+    if selection.boundary_line_allow is not None:
+        allow |= selection.boundary_line_allow
     # CLI object removal lifts the object veto but leaves its original protection until allowed.
-    return {'allow_mask': selection.selected & (~default | removed_objects),
+    return {'allow_mask': allow,
             'protect_mask': (default & ~selection.selected) | (protection == 1),
             'object_add_mask': selection.objects & ~editor.objects,
             'object_remove_mask': removed_objects,

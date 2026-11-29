@@ -4,6 +4,7 @@ This is data preparation, not supervised model training. A perceptual match is
 only a possible near-duplicate; the grouping evidence is kept for inspection.
 """
 from collections import Counter
+from collections.abc import Iterable
 import hashlib
 import json
 from pathlib import Path
@@ -207,13 +208,15 @@ def _contact_sheets(items, output):
 
 
 def prepare_dataset(source: Path, output: Path, seed: int = 20261107,
-                    prior_seen_names: tuple[str, ...] | list[str] = ()) -> dict:
+                    prior_seen_names: tuple[str, ...] | list[str] = (), *,
+                    relative_paths: Iterable[str | Path] | None = None) -> dict:
     """Inventory inputs without modifying them; keep near-duplicate groups isolated.
 
     Consumers MUST filter ``status == 'eligible'`` for tuning/evaluation. Excluded
     derivatives retain their group's split, but are never clean target labels.
     Task prefixes or filenames in ``prior_seen_names`` force their entire group
     to tune. The default is empty; callers must declare their own prior usage.
+    Supply relative_paths to repeat a selected cohort after new images are added.
     """
     source = Path(source).resolve()
     output = Path(output).resolve()
@@ -223,6 +226,16 @@ def prepare_dataset(source: Path, output: Path, seed: int = 20261107,
         raise ValueError('Audit output must be outside the read-only source directory')
     files = sorted((path for path in source.rglob('*') if path.is_file()
         and path.suffix.lower() in IMAGE_SUFFIXES), key=lambda path: path.relative_to(source).as_posix().casefold())
+    if relative_paths is not None:
+        if isinstance(relative_paths, (str, Path)):
+            raise ValueError('Expected a sequence of relative image paths')
+        names = [Path(name).as_posix() for name in relative_paths]
+        wanted = set(names)
+        if len(wanted) != len(names):
+            raise ValueError('Duplicate path in image selection')
+        files = [path for path in files if path.relative_to(source).as_posix() in wanted]
+        if len(files) != len(wanted):
+            raise ValueError('Image selection contains missing or out-of-directory paths')
     if not files:
         raise ValueError(f'No supported images in {source}')
     if any(not path.resolve().is_relative_to(source) for path in files):
@@ -294,6 +307,9 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=20261107)
     parser.add_argument('--prior-seen', action='append', default=[], metavar='NAME',
         help='Task prefix or filename already reviewed; repeat for each known sample family')
+    parser.add_argument('--files-from', type=Path, help='UTF-8 list of selected source-relative image paths, one per line')
     args = parser.parse_args()
-    result = prepare_dataset(args.source, args.output, args.seed, prior_seen_names=args.prior_seen)
+    names = args.files_from.read_text(encoding='utf-8-sig').splitlines() if args.files_from else None
+    result = prepare_dataset(args.source, args.output, args.seed, prior_seen_names=args.prior_seen,
+                             relative_paths=names)
     print(json.dumps({'summary': result['summary'], 'contact_sheets': result['contact_sheets']}, ensure_ascii=False, indent=2))

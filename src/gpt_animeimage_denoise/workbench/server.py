@@ -250,11 +250,14 @@ def create_server(workspace, *, port=0):
                 if (value is not None and (not value.isdecimal() or len(value) > 16)) or (view != 'original' and value is None):
                     raise ValueError('请指定节点缩略图的修订号。')
                 return self._send(200, documents.thumbnail(identifier, view, None if value is None else int(value)), 'image/png')
-            if not post and action == 'changes':
+            if not post and action in ('changes', 'review-groups'):
                 query = parse_qs(path.query, keep_blank_values=True)
                 values = query.get('revision', [])
                 if len(values) != 1 or not values[0].isdecimal() or len(values[0]) > 16:
-                    raise ValueError('请指定要核对的成品版本。')
+                    message = '请指定待确认分组的版本。' if action == 'review-groups' else '请指定要核对的成品版本。'
+                    raise ValueError(message)
+                if action == 'review-groups':
+                    return self._json(documents.review_groups(identifier, int(values[0])))
                 stages = query.get('stage', [None])
                 if len(stages) != 1:
                     raise ValueError('请选择要核对的编辑阶段。')
@@ -438,7 +441,8 @@ def launch_workbench(*, port=0, open_browser=True, workspace=None, browser=None)
     deadline = monotonic() + 5
     while True:
         try:
-            with _file_lock(workspace / '.gaid-instance.lock', wait=False), create_server(workspace, port=port) as server:
+            with (_file_lock(workspace / '.gaid-instance.lock', wait=False),
+                  create_server(workspace, port=port) as server):
                 _replace_json(marker, {'port': server.server_port, 'instance': server.instance})
                 address = f'http://127.0.0.1:{server.server_port}/'
                 print(f'GAID 工作台：{address}', flush=True)

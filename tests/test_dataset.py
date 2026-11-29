@@ -84,6 +84,16 @@ class DatasetAuditTest(unittest.TestCase):
         self.write('image.png',np.zeros((16,16,3),np.uint8))
         with self.assertRaises(ValueError):prepare_dataset(self.source,self.source/'审计')
 
+    def test_freeze_selected_files_when_source_collection_grows(self):
+        pixels = np.zeros((16, 16, 3), np.uint8)
+        self.write('入选.png', pixels)
+        self.write('后来加入.png', pixels + 1)
+        result = prepare_dataset(self.source, self.root/'audit', relative_paths=['入选.png'])
+        self.assertEqual([item['relative_path'] for item in result['items']], ['入选.png'])
+        for invalid in (['丢失.png'], ['../入选.png'], ['入选.png', '入选.png']):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                prepare_dataset(self.source, self.root/'other', relative_paths=invalid)
+
     def test_previously_seen_family_is_forced_to_tune_with_its_derivatives(self):
         for index in range(10):
             pixels=np.random.default_rng(300+index).integers(0,256,(64,96,3),dtype=np.uint8)

@@ -37,11 +37,23 @@ def _completed_case_source(source, case, report, digest):
     return rgb, alpha, icc
 
 
-def _cached_l0_baseline(source, workspace, digest, size, lam):
+def _workbench_policy():
+    from ..fusion import DEFAULT_POLICY, _policy
+
+    return _policy(dict(DEFAULT_POLICY, unknown_resolution='contour-guided'))
+
+
+def _check_cached_policy(report, policy):
+    if policy is not None and report['parameters'].get('policy') != policy:
+        raise ValueError('Workbench cache does not match the requested segmentation policy')
+
+
+def _cached_l0_baseline(source, workspace, digest, size, lam, *, policy=None):
     """Read an existing matching float candidate without opening the models."""
     output = _case_folder(Path(workspace).resolve(), digest)
     case = _case_folder(output, 'analysis')
     report = json.loads((case / 'report.json').read_text(encoding='utf-8'))
+    _check_cached_policy(report, policy)
     parameters = report['parameters']
     device = parameters['device']
     if (report['folder'] != 'analysis' or report['size'] != size
@@ -53,6 +65,8 @@ def _cached_l0_baseline(source, workspace, digest, size, lam):
 
 
 def _case_editor(source, case, report, digest):
+    from ..fusion_pipeline import BOUNDARY_LINE_FILE
+
     rgb, alpha, icc = _completed_case_source(source, case, report, digest)
     with Image.open(_verified_output(case, report, 'person_labels.png')) as image:
         labels = np.array(image)
@@ -60,13 +74,20 @@ def _case_editor(source, case, report, digest):
         objects = np.array(image.convert('L')) > 0
     with Image.open(_verified_output(case, report, 'unknown.png')) as image:
         unknown = np.array(image.convert('L')) > 0
-    return SelectionEditor(rgb, alpha, labels, objects, unknown), icc
+    lines = None
+    if BOUNDARY_LINE_FILE in report['output_hashes']:
+        with Image.open(_verified_output(case, report, BOUNDARY_LINE_FILE)) as image:
+            if image.mode != '1' or image.size != (rgb.shape[1], rgb.shape[0]):
+                raise ValueError('Boundary line protection must be binary on the original grid')
+            lines = np.array(image)
+    return SelectionEditor(rgb, alpha, labels, objects, unknown, boundary_line_protection=lines), icc
 
 
-def _cached_editor(source, workspace, digest, size):
+def _cached_editor(source, workspace, digest, size, *, policy=None):
     """Read a verified analysis grid without loading a denoising candidate."""
     case = _case_folder(_case_folder(Path(workspace).resolve(), digest), 'analysis')
     report = json.loads((case / 'report.json').read_text(encoding='utf-8'))
+    _check_cached_policy(report, policy)
     if report['folder'] != 'analysis' or report['size'] != size:
         raise ValueError('Workbench analysis does not match the requested source grid')
     return _case_editor(source, case, report, digest)[0]
@@ -132,13 +153,15 @@ class WorkbenchSession(ImageCandidates):
     """Use immutable analysis inputs while region choices and denoisers change."""
 
     def __init__(self, source, case_dir, source_sha256, device, editor, icc, baseline, baseline_lam,
-                 *, models, suspected_objects=None, baseline_method='l0', baseline_downscale=DOWNSCALE):
+                 *, models, suspected_objects=None, baseline_method='l0', baseline_downscale=DOWNSCALE,
+                 analysis_policy=None):
         self.source = source
         self.case_dir = case_dir
         self.name = source.name
         self.source_sha256 = source_sha256
         self.editor = editor
         self.suspected_objects = suspected_objects
+        self.analysis_policy = analysis_policy
         self._models = models
         self.height, self.width = editor.labels.shape
         super().__init__(editor.rgb, editor.alpha, icc, device, baseline, baseline_lam,
@@ -146,7 +169,7 @@ class WorkbenchSession(ImageCandidates):
 
     @classmethod
     def open(cls, source, workspace, *, device='auto', method='l0', lam=None, downscale=DOWNSCALE,
-             on_stage=None, preloaded_sky=None):
+             on_stage=None, preloaded_sky=None, policy=None):
         """Run or resume a fusion case using the document's actual denoiser."""
         from ..fusion_models import FusionModels
         from ..fusion_pipeline import process_image
@@ -160,7 +183,8 @@ class WorkbenchSession(ImageCandidates):
         del preloaded_sky  # Let the adapter release the moved model after the Sky pass.
         try:
             report = process_image(source, output, models, case_id='analysis', profile='fusion',
-                                   denoiser=method, lam=lam, downscale=downscale, on_stage=on_stage, _workbench=True)
+                                   denoiser=method, lam=lam, downscale=downscale, on_stage=on_stage,
+                                   policy=_workbench_policy() if policy is None else policy, _workbench=True)
         finally:
             models.release()
         if _sha(source) != digest:
@@ -186,11 +210,13 @@ class WorkbenchSession(ImageCandidates):
         return prepared
 
     @classmethod
-    def from_cache(cls, source, workspace, digest, size, *, method='l0', lam=None, downscale=DOWNSCALE):
+    def from_cache(cls, source, workspace, digest, size, *, method='l0', lam=None, downscale=DOWNSCALE,
+                   policy=None):
         """Restore the analysis grid, and reuse the float candidate when settings match."""
         output = _case_folder(Path(workspace).resolve(), digest)
         case = _case_folder(output, 'analysis')
         report = json.loads((case / 'report.json').read_text(encoding='utf-8'))
+        _check_cached_policy(report, policy)
         parameters = report['parameters']
         device = parameters['device']
         method, lam = resolve_denoiser(method, lam)
@@ -223,7 +249,8 @@ class WorkbenchSession(ImageCandidates):
                 # A damaged float cache does not invalidate the verified masks.
         return cls(source, case, digest, report['parameters']['device'], editor, icc, baseline,
                    report['parameters']['lambda'], models=models, suspected_objects=suspected,
-                   baseline_method=report['parameters'].get('denoiser', 'l0'), baseline_downscale=downscale)
+                   baseline_method=report['parameters'].get('denoiser', 'l0'), baseline_downscale=downscale,
+                   analysis_policy=report['parameters'].get('policy'))
 
     def _inference_device(self):
         if self._models is None:

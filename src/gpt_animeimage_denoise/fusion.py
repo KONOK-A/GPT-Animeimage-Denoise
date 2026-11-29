@@ -49,6 +49,14 @@ DEFAULT_POLICY = {
               'SAM score/stability rank shapes, not semantic classes.'],
 }
 
+COMPONENT_SOURCE_CODES = {
+    'component_seam': 29, 'component_boundary': 30, 'component_outfit': 31,
+}
+CONTOUR_SOURCE_CODES = {
+    'contour_surface': 32, 'contour_line': 33, 'contour_outfit': 34, 'contour_material': 35, 'contour_patch': 36,
+    'contour_tiny': 37,
+}
+
 
 def _policy(policy=None):
     result = deepcopy(DEFAULT_POLICY)
@@ -74,8 +82,23 @@ def _policy(policy=None):
         raise ValueError('Policy see_reference must be legacy or selective')
     if result['part_cooperation'] not in ('legacy', 'guarded'):
         raise ValueError('Policy part_cooperation must be legacy or guarded')
-    if result['unknown_resolution'] not in ('off', 'edge-guided'):
-        raise ValueError('Policy unknown_resolution must be off or edge-guided')
+    resolution = result['unknown_resolution']
+    if resolution not in ('off', 'edge-guided', 'component-guided', 'contour-guided'):
+        raise ValueError('Policy unknown_resolution must be off, edge-guided, component-guided or contour-guided')
+    if resolution in ('component-guided', 'contour-guided'):
+        # Reserve provenance codes that remain distinct from existing automatic
+        # decisions and manual edits, including when a custom policy is used.
+        codes = result['source_codes']
+        defaults = dict(COMPONENT_SOURCE_CODES)
+        if resolution == 'contour-guided':
+            defaults.update(CONTOUR_SOURCE_CODES)
+        configured = {**defaults, **{name: codes[name] for name in defaults if name in codes}}
+        if any(type(code) is not int or not 0 <= code <= 255 for code in (*codes.values(), *configured.values())):
+            raise ValueError('Component policy source codes must be uint8 integers')
+        occupied = set(code for name, code in codes.items() if name not in configured) | set(range(10, 15))
+        if occupied.intersection(configured.values()) or len(set(configured.values())) != len(configured):
+            raise ValueError('Component repair source codes must be distinct unused uint8 values')
+        codes.update(configured)
     parts = result['see_repair_parts']
     if (not isinstance(parts, list) or any(part not in ('face', 'mouth', 'hair', 'neck', 'objects') for part in parts)
             or len(set(parts)) != len(parts)):
@@ -122,7 +145,7 @@ def _validate_evidence(evidence, *, scores=True):
     return alpha, see
 
 
-def _view(log_scores, shape, policy, *, return_scores=False):
+def _view(log_scores, shape, policy, *, return_scores=False, contour_prior=False):
     """Resize every native log score before computing labels/confidence."""
     h, w = shape
     # Re-normalize interpolated log probabilities, retaining all twelve classes.
@@ -144,12 +167,20 @@ def _view(log_scores, shape, policy, *, return_scores=False):
     for fine_class, group in enumerate(V4_TO_GROUP):
         group_probabilities[group] += probabilities[fine_class]
     chosen = np.take_along_axis(group_probabilities, grouped[None], axis=0)[0]
+    if contour_prior:
+        # Keep plausible secondary classes without retaining another 7-plane
+        # original-grid probability tensor through the later repair passes.
+        plausible = np.zeros(shape, np.uint8)
+        cutoff = np.maximum(.06, chosen * .18)
+        for group, score in enumerate(group_probabilities):
+            plausible[score >= cutoff] |= 1 << group
     np.put_along_axis(group_probabilities, grouped[None], -np.inf, axis=0)
     other = group_probabilities.max(axis=0)
     margin = chosen - other
     strong = (chosen >= policy['m2f']) & (margin >= policy['margin'])
     if return_scores:
-        return grouped, strong, chosen, margin
+        scores = grouped, strong, chosen, margin
+        return (*scores, plausible) if contour_prior else scores
     return raw, grouped, strong
 
 
@@ -342,6 +373,8 @@ def fuse_evidence(evidence, policy=None):
 
 _RESOLVABLE_GROUPS = (0, 1, 2, 3, 6)
 _WEAR_CHANNELS = (1, 4, 6, 10, 11, 13, 15)
+_EDGE_MAX_DELTA = 35
+_EDGE_COLOR_SCALE = 12
 
 
 def _competing_see(see, original_see, group, threshold):
@@ -360,7 +393,7 @@ def _competing_see(see, original_see, group, threshold):
     return blocked
 
 
-def _unknown_graph(rgb, person, proposals, trusted):
+def _unknown_graph(rgb, person, proposals, trusted, valid_mask=None):
     """Connect admissible pixels with weighted 4-neighbor edges.
 
     Each class has two virtual roots: all existing labels for competition,
@@ -386,14 +419,16 @@ def _unknown_graph(rgb, person, proposals, trusted):
         delta = np.abs(colors[current].astype(np.int16) - colors[adjacent]).max(axis=1)
         # A hard contrast edge blocks traversal; weaker edges are expensive
         # compared to propagation along the same surface.
-        accepted = delta <= 35
+        accepted = delta <= _EDGE_MAX_DELTA
         current, adjacent, delta = current[accepted], adjacent[accepted], delta[accepted]
-        edge_cost = 1 + delta.astype(np.float32) / 12
+        edge_cost = 1 + delta.astype(np.float32) / _EDGE_COLOR_SCALE
         within = (nodes[adjacent] >= 0) & (proposed[current] == proposed[adjacent])
         sources.append(nodes[current[within]])
         targets.append(nodes[adjacent[within]])
         distances.append(edge_cost[within])
         seeded = labels[adjacent] < len(NAMES)
+        if valid_mask is not None:
+            seeded &= valid_mask.ravel()[adjacent]
         for layer, hits in enumerate((seeded, seeded & strict[adjacent])):
             classes, indices = labels[adjacent[hits]], nodes[current[hits]]
             costs[layer, classes, indices] = np.minimum(costs[layer, classes, indices], edge_cost[hits])
@@ -407,7 +442,66 @@ def _unknown_graph(rgb, person, proposals, trusted):
     return graph, flat
 
 
-def resolve_unknown_regions(rgb, evidence, regions, policy=None):
+def assign_boundary_regions(rgb, evidence, regions, policy=None, *, valid_mask=None, source_alpha=None):
+    """Replay only the contour pass on aligned, already-fused regions and evidence."""
+    from .boundary_assignment import assign_boundaries, source_visibility, stable_visibility
+
+    policy = _policy(dict(regions.get('policy', {}) if policy is None else policy,
+                          unknown_resolution='contour-guided'))
+    result = dict(regions, policy=policy, person_labels=regions['person_labels'].copy(),
+                  uncertain=regions['uncertain'].copy())
+    alpha, see = _validate_evidence(evidence)
+    shape = result['person_labels'].shape
+    if (alpha.shape != shape or evidence.get('m2f_original') is None
+            or evidence.get('see_original_logits') is None):
+        raise ValueError('Contour assignment needs aligned dual-view evidence')
+    valid = stable_visibility(source_visibility(shape, valid_mask, source_alpha), source_alpha)
+    white = _view(evidence['m2f_white'], shape, policy, return_scores=True, contour_prior=True)
+    original = _view(evidence['m2f_original'], shape, policy, return_scores=True, contour_prior=True)
+    assign_boundaries(rgb, result, alpha, see, evidence['see_original_logits'], white, original,
+                      valid_mask=valid, source_alpha=source_alpha)
+    return _refresh_regions(result)
+
+
+def _material_replay_inputs(rgb, evidence, regions, policy, valid_mask, source_alpha):
+    from .boundary_assignment import _visible_rgb, source_visibility, stable_visibility
+
+    policy = _policy(dict(regions.get('policy', {}) if policy is None else policy,
+                          unknown_resolution='contour-guided'))
+    alpha, see = _validate_evidence(evidence)
+    shape = regions['person_labels'].shape
+    if (alpha.shape != shape or rgb.shape != (*shape, 3) or rgb.dtype != np.uint8
+            or evidence.get('m2f_original') is None or evidence.get('see_original_logits') is None):
+        raise ValueError('Material continuation needs aligned dual-view evidence and original-grid uint8 RGB')
+    valid = stable_visibility(source_visibility(shape, valid_mask, source_alpha), source_alpha)
+    white = _view(evidence['m2f_white'], shape, policy, return_scores=True, contour_prior=True)
+    original = _view(evidence['m2f_original'], shape, policy, return_scores=True, contour_prior=True)
+    return (_visible_rgb(rgb, source_alpha), dict(regions, policy=policy),
+            alpha, see, evidence['see_original_logits'], white, original), valid
+
+
+def material_continuations(rgb, evidence, regions, policy=None, *, valid_mask=None, source_alpha=None):
+    """Return added flat positions and groups without modifying a finished contour result."""
+    from .material_continuation import find_material_continuations
+
+    inputs, valid = _material_replay_inputs(rgb, evidence, regions, policy, valid_mask, source_alpha)
+    return find_material_continuations(*inputs, valid_mask=valid)
+
+
+def cloth_patch_assignments(rgb, evidence, regions, original_labels, policy=None, *, valid_mask=None, source_alpha=None):
+    """Return local cloth corrections against the pre-contour group raster."""
+    from .material_continuation import find_cloth_patch_assignments
+
+    inputs, valid = _material_replay_inputs(rgb, evidence, regions, policy, valid_mask, source_alpha)
+    if (not isinstance(original_labels, np.ndarray) or original_labels.dtype != np.uint8
+            or original_labels.shape != regions['person_labels'].shape):
+        raise ValueError('Cloth patch correction needs aligned pre-contour uint8 labels')
+    visible, prepared, *evidence_views = inputs
+    return find_cloth_patch_assignments(visible, prepared, original_labels == 255, *evidence_views, valid_mask=valid)
+
+
+def resolve_unknown_regions(rgb, evidence, regions, policy=None, *, valid_mask=None, original_rgb=None,
+                            source_alpha=None):
     """Resolve supported post-SAM gaps without changing existing labels."""
     policy = _policy(regions.get('policy') if policy is None else policy)
     result = dict(regions, policy=policy, person_labels=regions['person_labels'].copy(),
@@ -415,11 +509,22 @@ def resolve_unknown_regions(rgb, evidence, regions, policy=None):
     person = result['person_labels']
     unknown = (person == 255) & result['uncertain']
     before = int(unknown.sum())
-    enabled = policy['unknown_resolution'] == 'edge-guided'
+    contour_guided = policy['unknown_resolution'] == 'contour-guided'
+    component_guided = contour_guided or policy['unknown_resolution'] == 'component-guided'
+    enabled = component_guided or policy['unknown_resolution'] == 'edge-guided'
     report = {'enabled': enabled, 'unknown_before': before, 'unknown_after': before,
               'agreement_pixels': 0, 'boundary_pixels': 0,
               'by_group': {NAMES[group]: {'agreement': 0, 'boundary': 0} for group in _RESOLVABLE_GROUPS}}
     result['unknown_resolution'] = report
+    if component_guided:
+        from .component_repair import component_report, repair_components
+        result['component_repair'] = component_report(before)
+    if contour_guided:
+        from .boundary_assignment import assign_boundaries, assignment_report, source_visibility, stable_visibility
+        valid_mask = source_visibility(person.shape, valid_mask, source_alpha)
+        result['boundary_assignment'] = assignment_report(before)
+        protected_lines = result.setdefault('boundary_line_protection', np.zeros_like(unknown))
+        result['boundary_assignment']['line_protected_pixels'] = int(protected_lines.sum())
     if (not enabled or not before or evidence.get('m2f_original') is None
             or evidence.get('see_original_logits') is None):
         return _refresh_regions(result)
@@ -428,13 +533,48 @@ def resolve_unknown_regions(rgb, evidence, regions, policy=None):
     original_see = evidence['see_original_logits']
     if rgb.shape != (*person.shape, 3) or rgb.dtype != np.uint8 or alpha.shape != person.shape:
         raise ValueError('Unknown resolution needs original-grid uint8 RGB and aligned evidence')
-    white, white_strong, wp, wm = _view(evidence['m2f_white'], person.shape, policy, return_scores=True)
-    original, original_strong, op, om = _view(evidence['m2f_original'], person.shape, policy, return_scores=True)
+    white_view = _view(evidence['m2f_white'], person.shape, policy, return_scores=True, contour_prior=contour_guided)
+    original_view = _view(evidence['m2f_original'], person.shape, policy, return_scores=True, contour_prior=contour_guided)
+    white, white_strong, wp, wm = white_view[:4]
+    original, original_strong, op, om = original_view[:4]
+    mid = max(.55, policy['m2f'] - .20)
+    soft = max(.48, mid - .07)
+    strict_margin = max(.15, policy['margin'])
+    soft_margin = max(.10, strict_margin - .05)
+    wmids, omids = (wp >= mid) & (wm >= strict_margin), (op >= mid) & (om >= strict_margin)
+    dual_mid = wmids & omids
+    weak = (wp >= soft) & (op >= soft) & (wm >= soft_margin) & (om >= soft_margin)
+    edge_confidence = dual_mid | (weak & (wmids | omids))
+    del wmids, omids, weak
+    if not contour_guided:
+        del wp, wm, op, om, white_view, original_view
+    trusted = _resolve_edge_guided(rgb, result, alpha, see, original_see,
+                                   white, white_strong, original, original_strong, dual_mid, edge_confidence,
+                                   valid_mask=valid_mask if contour_guided else None)
+    if component_guided:
+        repair_components(rgb if original_rgb is None else original_rgb, result, alpha, see, original_see,
+                          (white, white_strong), (original, original_strong), trusted, valid_mask=valid_mask,
+                          mask_hidden_color=contour_guided)
+    if contour_guided:
+        assign_boundaries(rgb if original_rgb is None else original_rgb, result, alpha, see, original_see,
+                          white_view, original_view, valid_mask=stable_visibility(valid_mask, source_alpha),
+                          source_alpha=source_alpha)
+    return _refresh_regions(result)
+
+
+def _resolve_edge_guided(rgb, result, alpha, see, original_see,
+                         white, white_strong, original, original_strong, dual_mid, edge_confidence,
+                         *, valid_mask=None):
+    policy, report = result['policy'], result['unknown_resolution']
+    person = result['person_labels']
+    unknown = (person == 255) & result['uncertain']
     same = white == original
     trusted = same & white_strong & original_strong & (person == white)
-    suspected = regions.get('suspected_objects', False)
-    blocked = (regions['objects'] | suspected | regions.get('_view_conflict', False)
+    suspected = result.get('suspected_objects', False)
+    blocked = (result['objects'] | suspected | result.get('_view_conflict', False)
                | (see[18] > policy['see']) | (original_see[18] > policy['see']))
+    if valid_mask is not None:
+        blocked |= ~valid_mask
     trusted &= ~blocked & np.where(person == 0, alpha <= .08, alpha >= .93)
     if (trusted & (person == 0)).any():
         # Enclosed holes can be false background on a light garment or hair.
@@ -445,17 +585,7 @@ def resolve_unknown_regions(rgb, evidence, regions, policy=None):
         border[:, [0, -1]] = True
         outside = binary_propagation(border & background, mask=background)
         trusted &= (person != 0) | outside
-    # Explicitly raising the primary gate in a custom policy also raises the
-    # rescue floor, so this step cannot silently defeat a stricter policy.
-    mid = max(.55, policy['m2f'] - .20)
-    soft = max(.48, mid - .07)
-    strict_margin = max(.15, policy['margin'])
-    soft_margin = max(.10, strict_margin - .05)
-    wmids, omids = (wp >= mid) & (wm >= strict_margin), (op >= mid) & (om >= strict_margin)
-    dual_mid = wmids & omids
-    weak = (wp >= soft) & (op >= soft) & (wm >= soft_margin) & (om >= soft_margin)
-    eligible = unknown & ~blocked & same & (dual_mid | (weak & (wmids | omids)))
-    del wp, wm, op, om
+    eligible = unknown & ~blocked & same & edge_confidence
     radius = max(2, round(12 * min(person.shape) / 2048))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
     proposals = np.full(person.shape, 255, np.uint8)
@@ -470,18 +600,17 @@ def resolve_unknown_regions(rgb, evidence, regions, policy=None):
             candidate &= ~_competing_see(see, original_see, group, max(2, policy['see']))
             proposals[candidate] = group
     if not (proposals != 255).any():
-        return _refresh_regions(result)
+        return trusted
 
-    graph, flat = _unknown_graph(rgb, person, proposals, trusted)
+    graph, flat = _unknown_graph(rgb, person, proposals, trusted, valid_mask)
     count = flat.size
     groups = len(NAMES)
     # Distance includes a color penalty. The geometric cap was already
     # enforced above, so give dual agreement room for mild surface variation.
     agreement_budget = 2 * radius
     nearby = dijkstra(graph, indices=np.arange(count, count + groups), limit=agreement_budget + 2)[:, :count]
-    result['source_map'] = regions['source_map'].copy()
-    for key in ('conflict', 'consensus'):
-        result[key] = regions[key].copy()
+    for key in ('source_map', 'conflict', 'consensus'):
+        result[key] = result[key].copy()
     for group in _RESOLVABLE_GROUPS:
         hits = proposals.ravel()[flat] == group
         if not hits.any():
@@ -503,5 +632,5 @@ def resolve_unknown_regions(rgb, evidence, regions, policy=None):
             amount = int(resolved.size)
             report[stage + '_pixels'] += amount
             report['by_group'][NAMES[group]][stage] = amount
-    report['unknown_after'] = before - report['agreement_pixels'] - report['boundary_pixels']
-    return _refresh_regions(result)
+    report['unknown_after'] = report['unknown_before'] - report['agreement_pixels'] - report['boundary_pixels']
+    return trusted

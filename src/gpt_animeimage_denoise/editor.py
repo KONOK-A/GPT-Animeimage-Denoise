@@ -13,7 +13,7 @@ DEFAULT_MODULES = ('skin', 'face', 'hair')
 class SelectionEditor:
     """Combine module choices and manual strokes under immutable vetoes."""
 
-    def __init__(self, rgb, alpha, labels, objects, unknown):
+    def __init__(self, rgb, alpha, labels, objects, unknown, *, boundary_line_protection=None):
         from .filters import _bool_mask, _original_rgb
 
         self.rgb = _original_rgb(rgb)
@@ -35,6 +35,11 @@ class SelectionEditor:
         if alpha is not None:
             self.hard_protection |= alpha == 0
         self.hard_protection.setflags(write=False)
+        self.boundary_line_protection = None
+        if boundary_line_protection is not None:
+            lines = _bool_mask(boundary_line_protection, shape, 'boundary line protection').copy()
+            lines.setflags(write=False)
+            self.boundary_line_protection = lines
         self._strokes = np.zeros(shape, np.int8)
         self._scale = min(shape) / 2048
 
@@ -87,6 +92,8 @@ class SelectionEditor:
         weight = build_weight(self.selection(modules), self.hard_protection, self.rgb,
                               feather_radius=16 * self._scale, structure_radius=5 * self._scale,
                               structure_protection=structure_protection)
+        if self.boundary_line_protection is not None:
+            weight[self.boundary_line_protection & (self._strokes <= 0)] = 0
         weight *= np.float32(strength)
         weight[weight < 1 / 255] = 0
         return weight
@@ -105,4 +112,7 @@ class SelectionEditor:
         """Return allow/protect edits relative to the automatic default scope."""
         default = np.isin(self.labels, [MODULES[name] for name in DEFAULT_MODULES]) & ~self.hard_protection
         chosen = self.selection(modules)
-        return chosen & ~default, default & ~chosen
+        explicit_allow = ~default
+        if self.boundary_line_protection is not None:
+            explicit_allow[self.boundary_line_protection] = self._strokes[self.boundary_line_protection] > 0
+        return chosen & explicit_allow, default & ~chosen

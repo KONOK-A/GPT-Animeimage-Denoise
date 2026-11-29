@@ -16,7 +16,7 @@ from .corrections import MODULES, apply_corrections, load_edits
 from .filters import blend, build_weight, gradient_preserving_candidate, validate_unit_interval, whole_weight
 from .denoisers import (describe_denoiser, resolve_denoiser, uses_sr, uses_l0,
                         super_resolve, smooth_candidate)
-from .fusion import _policy, fuse_evidence, reference_regions
+from .fusion import COMPONENT_SOURCE_CODES, CONTOUR_SOURCE_CODES, _policy, fuse_evidence, reference_regions
 from .pipeline import (_assert_inputs_safe, _case_folder, _digest,
                        _json, _l0_callable_signature, _read_source, _save_rgb, _sha)
 
@@ -26,6 +26,7 @@ OUTPUT_FILES = ['original.png', 'result.png', 'person_labels.png', 'raw_labels.p
                 'preview.png', 'regions.json', *['module_' + name + '.png' for name in MODULES]]
 WHOLE_OUTPUT_FILES = ('original.png', 'result.png', 'protected.png', 'weight.npy', 'weight.png', 'preview.png')
 WORKBENCH_FILES = ('person_labels.png', 'objects.png', 'unknown.png', 'suspected_objects.png')
+BOUNDARY_LINE_FILE = 'boundary_line_protection.png'
 
 DEFAULT_STRUCTURE_PROTECTION = 0.2
 DEFAULT_RESTORATION_GAIN = 0.25
@@ -34,6 +35,23 @@ DEFAULT_RESTORATION_GAIN = 0.25
 def _code_hash(names):
     root = Path(__file__).resolve().parent
     return _digest({name: _sha(root / name) for name in names})
+
+
+def _implementation_hash(mode):
+    return _code_hash(['fusion_pipeline.py', 'corrections.py', 'fusion.py', 'auto_sam.py',
+                       'fusion_models.py', 'grouping.py', 'filters.py', 'pipeline.py', 'denoisers.py',
+                       'methods.py', 'semantic_repair.py', 'devices.py', '../denoise.py', '../l0_cuda.py',
+                       '../tiled_inference.py', *(['component_repair.py'] if mode in (
+                           'component-guided', 'contour-guided') else []),
+                       *(['boundary_assignment.py', 'material_continuation.py'] if mode == 'contour-guided' else [])])
+
+
+def _case_output_files(profile, policy):
+    if profile == 'whole':
+        return WHOLE_OUTPUT_FILES
+    if profile == 'fusion' and policy['unknown_resolution'] == 'contour-guided':
+        return (*OUTPUT_FILES, BOUNDARY_LINE_FILE)
+    return OUTPUT_FILES
 
 
 def _targets(output, folder, files=OUTPUT_FILES):
@@ -204,10 +222,11 @@ def _validate_regions(regions, shape):
         value = regions[name]
         if not isinstance(value, np.ndarray) or value.shape != shape or value.dtype != bool:
             raise ValueError('Invalid region mask: ' + name)
-    if 'suspected_objects' in regions:
-        value = regions['suspected_objects']
-        if not isinstance(value, np.ndarray) or value.shape != shape or value.dtype != bool:
-            raise ValueError('Invalid region mask: suspected_objects')
+    for name in ('suspected_objects', 'boundary_line_protection'):
+        if name in regions:
+            value = regions[name]
+            if not isinstance(value, np.ndarray) or value.shape != shape or value.dtype != bool:
+                raise ValueError('Invalid region mask: ' + name)
 
 
 def _manual_sam(rgb, edits, models):
@@ -236,10 +255,13 @@ def _resume(folder, fingerprint, warnings, output_files=OUTPUT_FILES):
         report = json.loads(path.read_text(encoding='utf-8'))
         if report.get('status') != 'complete' or report.get('fingerprint') != fingerprint:
             return None
-        if set(report['output_hashes']) != set(output_files):
+        hashes = report['output_hashes']
+        required = set(output_files)
+        permitted = required | {BOUNDARY_LINE_FILE} if output_files == WORKBENCH_FILES else required
+        if not isinstance(hashes, dict) or not required <= hashes.keys() <= permitted:
             raise ValueError('result inventory mismatch')
         if any(not (folder / name).is_file() or _sha(folder / name) != digest
-               for name, digest in report['output_hashes'].items()):
+               for name, digest in hashes.items()):
             raise ValueError('result hash mismatch')
     except (OSError, ValueError, KeyError, TypeError) as error:
         warnings.append('result cache rejected and recomputed: ' + type(error).__name__)
@@ -303,6 +325,9 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
         policy, policy_path, policy_hash = _load_policy(policy, policy_path)
     if profile == 'reference':
         policy = dict(policy, semantic_repair='off', outfit_reference='off')
+    mode = None if whole else policy['unknown_resolution']
+    component_guided = mode in ('component-guided', 'contour-guided')
+    contour_guided = mode == 'contour-guided'
     source = Path(source).resolve(); output = Path(output_root).resolve()
     input_hash = _sha(source)
     if case_id is None:
@@ -310,21 +335,20 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
         case_id = stem + '-' + input_hash[:10]
     case_id = _case_id_for_profile(case_id, profile)
     folder = _case_folder(output, case_id)
-    case_files = WHOLE_OUTPUT_FILES if whole else OUTPUT_FILES
+    case_files = _case_output_files(profile, policy)
+    targets = _targets(output, folder, (*OUTPUT_FILES, BOUNDARY_LINE_FILE) if _workbench else case_files)
     rgb, original_alpha, icc = _read_source(source)
     edits = None if whole else load_edits(edits_path, rgb.shape[:2], input_hash)
     edit_inputs = () if edits is None else edits['input_paths']
     edit_hashes = {} if edits is None else edits['hashes']
     policy_inputs = [policy_path] if policy_path is not None else []
     inputs = list(dict.fromkeys([source, *edit_inputs, *policy_inputs, *map(Path, _input_paths)]))
-    _assert_inputs_safe(_targets(output, folder, case_files), inputs)
+    _assert_inputs_safe(targets, inputs)
     _assert_case_profile(folder, profile)
     input_snapshots = {str(path): _sha(path) for path in [source, *edit_inputs]}
     if policy_path is not None:
         input_snapshots[str(policy_path)] = policy_hash
-    code = _code_hash(['fusion_pipeline.py', 'corrections.py', 'fusion.py', 'auto_sam.py',
-                       'fusion_models.py', 'grouping.py', 'filters.py', 'pipeline.py', 'denoisers.py', 'methods.py', 'semantic_repair.py',
-                       'devices.py', '../denoise.py', '../l0_cuda.py', '../tiled_inference.py'])
+    code = _implementation_hash(mode)
     device = str(device if device is not None else getattr(models, 'device', 'cpu'))
     stage('candidate')
     denoiser_config = describe_denoiser(denoiser, device, sr_fn=sr_fn, downscale=downscale)
@@ -334,7 +358,7 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
     if uses_sr(denoiser) and sr_fn is None:
         sr_model_path = Path(denoiser_config['model']['path']).resolve()
         inputs.append(sr_model_path)
-        _assert_inputs_safe(_targets(output, folder, case_files), inputs)
+        _assert_inputs_safe(targets, inputs)
         if sr_model_path.is_file():
             model_digest = _sha(sr_model_path)
             if model_digest != denoiser_config['model']['expected_sha256']:
@@ -358,6 +382,7 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
         resumed['split'] = split
         return resumed
     started = time.perf_counter()
+    boundary_lines = None
     if not whole:
         segment_rgb = rgb
         if original_alpha is not None:
@@ -387,19 +412,40 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
                 lambda value: _validate_evidence(value, rgb.shape[:2], profile == 'fusion'), warnings, inputs)
         candidate_models = models
         if not _workbench:
-            candidate_models = _CandidateCache(models, output, dict(evidence_identity, policy=policy,
+            sam_policy = policy
+            if component_guided:
+                # The repair modes use the same SAM prompts before unknown repair.
+                repair_sources = COMPONENT_SOURCE_CODES.keys()
+                if contour_guided:
+                    repair_sources = repair_sources | CONTOUR_SOURCE_CODES.keys()
+                sam_policy = dict(policy, unknown_resolution='edge-guided',
+                                  source_codes={name: code for name, code in policy['source_codes'].items()
+                                                if name not in repair_sources})
+            candidate_models = _CandidateCache(models, output, dict(evidence_identity, policy=sam_policy,
                 edits=edits['hashes'], sam_code=_code_hash(['auto_sam.py', 'corrections.py'])), warnings, inputs)
         if profile == 'reference':
             regions = reference_regions(evidence)
             regions['policy'] = dict(policy, profile='reference')
         else:
             regions = fuse_evidence(evidence, policy=policy)
-            regions = refine_regions(segment_rgb, evidence, regions, candidate_models, policy=policy)
+            if component_guided:
+                guide = {'valid_mask': None if original_alpha is None else original_alpha != 0, 'original_rgb': rgb}
+                if contour_guided:
+                    guide['source_alpha'] = original_alpha
+                regions = refine_regions(segment_rgb, evidence, regions, candidate_models, policy=policy,
+                                         **guide)
+            else:
+                regions = refine_regions(segment_rgb, evidence, regions, candidate_models, policy=policy)
         _validate_regions(regions, rgb.shape[:2])
         manual_masks, manual_records = _manual_sam(segment_rgb, edits, candidate_models)
         regions = apply_corrections(regions, edits, manual_masks)
         regions['sam_records'] = [*regions.get('sam_records', []), *manual_records]
         unknown = regions['person_labels'] == 255
+        component_report = regions.get('component_repair')
+        if component_report is not None:
+            from .component_repair import report_final_repairs
+            report_final_repairs(regions, unknown)
+        boundary_report = regions.get('boundary_assignment')
         suspected_objects = regions.get('suspected_objects', np.zeros_like(unknown))
         suspected_objects &= ~regions['objects']
         # The default scope stays skin/face/hair, even if an upstream allowed mask is broader.
@@ -413,6 +459,15 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
         if original_alpha is not None:
             regions['protected'] |= original_alpha == 0
         regions['allowed'] &= ~regions['protected']
+        if 'boundary_line_protection' in regions:
+            boundary_lines = regions['boundary_line_protection'] & ~(
+                unknown | regions['objects'] | suspected_objects | reviewed_allow)
+            if original_alpha is not None:
+                boundary_lines &= original_alpha != 0
+            regions['boundary_line_protection'] = boundary_lines
+        if boundary_report is not None:
+            from .boundary_assignment import report_final_assignment
+            report_final_assignment(regions, unknown)
         release = getattr(models, 'release', None)
         if release is not None:
             release()
@@ -430,6 +485,10 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
             weight = build_weight(allowed, protected, rgb,
                 feather_radius=16 * scale, structure_radius=5 * scale, gradient_threshold=4,
                 structure_protection=structure_protection)
+            if boundary_lines is not None:
+                # Preserve ink without treating its pixels as holes in the feathered part.
+                weight[boundary_lines] = 0
+                protected = protected | boundary_lines
             weight *= np.float32(strength); weight[weight < 1 / 255] = 0
     stage('candidate')
     sr_hit = None; sr_identity = None; candidate_input = rgb
@@ -479,14 +538,22 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
         'edits': edit_hashes, 'input_paths': [str(p) for p in inputs],
         'candidate_cache_identity': candidate_identity, 'candidate_cache_stage': candidate_stage,
         'warnings': warnings}
+    if not whole and component_report is not None:
+        report['component_repair'] = component_report
+    if not whole and boundary_report is not None:
+        report['boundary_assignment'] = boundary_report
     if _workbench:
         folder.mkdir(parents=True, exist_ok=True)
         for name, pixels in zip(WORKBENCH_FILES, grid, strict=True):
             image = pixels.astype(np.uint8) * 255 if pixels.dtype == bool else pixels
             Image.fromarray(image).save(folder / name, compress_level=1)
+        workbench_files = WORKBENCH_FILES
+        if boundary_lines is not None and boundary_lines.any():
+            Image.fromarray(boundary_lines).save(folder / BOUNDARY_LINE_FILE, compress_level=1)
+            workbench_files = (*workbench_files, BOUNDARY_LINE_FILE)
         if any(_sha(path) != digest for path, digest in input_snapshots.items()):
             raise RuntimeError('Source or model changed while preparing the workbench')
-        report['output_hashes'] = {name: _sha(folder / name) for name in WORKBENCH_FILES}
+        report['output_hashes'] = {name: _sha(folder / name) for name in workbench_files}
         _json(folder / 'report.json', report)
         return report
     stage('compose')
@@ -502,6 +569,9 @@ def process_image(source, output_root, models, *, profile='fusion', case_id=None
     np.save(folder / 'weight.npy', weight, allow_pickle=False)
     Image.fromarray(np.ceil(weight * 255).astype(np.uint8)).save(folder / 'weight.png')
     Image.fromarray(protected.astype(np.uint8) * 255).save(folder / 'protected.png')
+    if BOUNDARY_LINE_FILE in case_files:
+        lines = np.zeros(rgb.shape[:2], bool) if boundary_lines is None else boundary_lines
+        Image.fromarray(lines).save(folder / BOUNDARY_LINE_FILE)
     if not whole:
         for name in ('person_labels', 'raw_labels', 'source_map'):
             Image.fromarray(regions[name]).save(folder / (name + '.png'))
@@ -609,8 +679,9 @@ def process_batch(manifest=None, output_root=None, models=None, *, directory=Non
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError('limit must be positive')
     policy_hash = None
+    resolved_policy = None
     if not whole:
-        _, policy_path, policy_hash = _load_policy(policy, policy_path)
+        resolved_policy, policy_path, policy_hash = _load_policy(policy, policy_path)
     output = Path(output_root).resolve()
     manifest_path = None
     if directory is not None:
@@ -651,7 +722,7 @@ def process_batch(manifest=None, output_root=None, models=None, *, directory=Non
         sr_device = str(device if device is not None else getattr(models, 'device', 'cpu'))
         configuration = describe_denoiser(denoiser, sr_device, downscale=downscale)
         all_inputs.append(Path(configuration['model']['path']).resolve())
-    case_files = WHOLE_OUTPUT_FILES if whole else OUTPUT_FILES
+    case_files = _case_output_files(profile, resolved_policy)
     folders = set()
     for item in items:
         folder = _case_folder(output, _case_id_for_profile(item['id'], profile))

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>分区验收裁片审阅</title>
+  <link rel="stylesheet" href="review.css">
+  <script defer src="review-data.js"></script>
+  <script defer src="review.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div><h1>分区验收裁片审阅</h1><p>对照原图，修正遮罩。逐张确认后导出一次。</p></div>
+    <div class="completion">
+      <span id="progress-text" aria-live="polite">正在加载裁片…</span>
+      <progress id="progress" value="0" max="24" aria-label="已确认裁片"></progress>
+      <button id="finalize" class="primary" disabled>确认整包并导出</button>
+    </div>
+  </header>
+  <main class="workspace">
+    <aside class="sidebar">
+      <div class="draft-actions">
+        <button id="save-draft">保存草稿</button>
+        <button id="open-draft">读取草稿</button>
+        <input type="file" id="draft-file" accept=".json,application/json" hidden>
+      </div>
+      <nav id="regions" aria-label="审阅裁片"></nav>
+    </aside>
+    <section class="detail" aria-labelledby="region-title">
+      <div class="region-head">
+        <div class="region-info">
+          <h2 id="region-title"></h2>
+          <p id="region-note"></p>
+          <small id="region-source"></small>
+        </div>
+        <details class="context"><summary>查看全图位置</summary><div id="context-stage"><img id="context-image" alt="整张原图"><div id="context-box"></div></div></details>
+      </div>
+      <div class="toolbar">
+        <div id="palette" class="palette" role="group" aria-label="分区画笔"></div>
+        <div class="settings">
+          <label>叠加 <input id="opacity" type="range" min="0" max="80" value="46"></label>
+          <label>笔宽 <input id="brush-size" type="range" min="1" max="72" value="15"><output for="brush-size" id="brush-width">15 px</output></label>
+          <label>放大 <select id="zoom"><option value="fit">适合窗口</option><option value="1">原像素</option><option value="2">200%</option></select></label>
+          <button id="undo" disabled>撤销</button>
+          <button id="reset" disabled>恢复预标</button>
+        </div>
+      </div>
+      <div id="views" class="views">
+        <div class="pair">
+          <figure class="pane"><figcaption>原图</figcaption><img id="original" draggable="false" alt="当前裁片原图"></figure>
+          <figure class="pane"><figcaption><span id="overlay-title">旧版分区预标注 · 待核对</span><label title="青绿色表示需要保留原图的线条"><input type="checkbox" id="show-keep" checked>显示保线</label></figcaption>
+            <div id="surface"><img id="underlay" draggable="false" alt=""><canvas id="paint" aria-label="在裁片上绘制标签和保线"></canvas></div>
+          </figure>
+        </div>
+      </div>
+      <div class="foot">
+        <p id="instructions">在右图画笔修正。可确定类别时为像素标明归属，原图难以辨认时选「忽略」。薄线用「保留原图」描画。</p>
+        <div class="step-actions">
+          <button id="previous">上一个</button><button id="next">下一个</button>
+          <button id="confirm" class="primary" disabled>确认此裁片并继续</button>
+        </div>
+      </div>
+      <p id="message" role="status" aria-live="polite"></p>
+      <button id="retry" hidden>重试载入此裁片</button>
+    </section>
+  </main>
+</body>
+</html>

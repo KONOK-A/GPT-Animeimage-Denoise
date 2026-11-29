@@ -45,6 +45,115 @@ class WorkbenchSessionTest(unittest.TestCase):
              mock.patch.object(fusion_pipeline, 'smooth_candidate', return_value=self.baseline):
             return WorkbenchSession.open(self.source, workspace or self.root / 'work', device='cpu', **options)
 
+    def test_default_workbench_upgrades_a_v5_case_and_replays_edits(self):
+        from gpt_animeimage_denoise.fusion import DEFAULT_POLICY
+
+        ready = test_workbench_documents.DocumentsTest.ready
+        original = self.source.read_bytes()
+        legacy = self.open_session(self.root / 'cases', policy=DEFAULT_POLICY)
+        with mock.patch('gpt_animeimage_denoise.workbench.documents._ANALYSIS_VERSION', 5), \
+                Documents(self.root, opener=lambda *_: legacy) as docs:
+            opened = docs.open(original, 'input.png')
+            doc = opened['id']
+            initial = ready(self, doc, opened['revision'], docs=docs)
+            docs.pin(doc, initial['revision'])
+            pinned = docs.asset(doc, 'a', download=True)
+            edit = {'stage': 'range', 'tool': 'exclude', 'points': [[17, 18]], 'radius': 2}
+            edited = docs.update(doc, {'revision': initial['revision'], 'settings': initial['settings'],
+                                       'edits': [edit], 'cursor': 1})
+            before = ready(self, doc, edited['revision'], docs=docs)
+
+        report_path = legacy.case_dir / 'report.json'
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        self.assertEqual(report['parameters']['policy']['unknown_resolution'], 'edge-guided')
+        draft_path = self.root / 'documents' / doc / 'draft.json'
+        with (mock.patch('gpt_animeimage_denoise.workbench.documents.part_models_present', return_value=False),
+              mock.patch('gpt_animeimage_denoise.workbench.session.WorkbenchSession.open',
+                         side_effect=AssertionError('valid legacy cache should work without models')),
+              Documents(self.root) as offline):
+            self.assertEqual(offline.get(doc), before)
+            adjustment = offline.update(doc, {'revision': before['revision'],
+                'settings': {**before['settings'], 'strength': .75}, 'edits': [edit], 'cursor': 1})
+            before = ready(self, doc, adjustment['revision'], docs=offline)
+            self.assertEqual(json.loads(draft_path.read_text(encoding='utf-8'))['_analysis_version'], 5)
+        with (mock.patch('gpt_animeimage_denoise.workbench.documents.part_models_present', return_value=True),
+              mock.patch('gpt_animeimage_denoise.workbench.session.resolve_device', return_value='cpu'),
+              mock.patch('gpt_animeimage_denoise.fusion_models.FusionModels', return_value=self.models),
+              mock.patch.object(fusion_pipeline, 'fuse_evidence', side_effect=regions) as fuse,
+              mock.patch.object(fusion_pipeline, 'refine_regions', side_effect=lambda rgb, ev, reg, models, **_: reg),
+              mock.patch.object(fusion_pipeline, 'smooth_candidate', return_value=self.baseline),
+              Documents(self.root) as reopened):
+            pending = reopened.get(doc)
+            self.assertEqual(pending['revision'], before['revision'] + 1)
+            current = ready(self, doc, pending['revision'], docs=reopened)
+            self.assertEqual(current, reopened.get(doc))
+            self.assertEqual((current['edits'], current['cursor']), ([edit], 1))
+            self.assertEqual(current['settings'], before['settings'])
+            self.assertEqual(reopened.asset(doc, 'a', download=True), pinned)
+            with Image.open(BytesIO(reopened.asset(doc, 'b', download=True))) as image:
+                np.testing.assert_array_equal(np.asarray(image)[18, 17, :3], self.rgb[18, 17])
+            self.assertEqual(fuse.call_args.kwargs['policy']['unknown_resolution'], 'contour-guided')
+            self.assertEqual(reopened.preferences.read()['default_profile'], 'auto')
+
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        self.assertEqual(report['parameters']['policy']['unknown_resolution'], 'contour-guided')
+        self.assertEqual(json.loads(draft_path.read_text(encoding='utf-8'))['_analysis_version'], 6)
+
+    def test_analysis_update_replays_edits_and_replaces_only_the_current_suspect_assets(self):
+        from gpt_animeimage_denoise.workbench import documents
+
+        workspace = self.root / 'workbench'
+        ready = test_workbench_documents.DocumentsTest.ready
+        original = self.source.read_bytes()
+        suspects = np.zeros(self.alpha.shape, bool)
+
+        def classify(evidence, policy):
+            return {**regions(evidence, policy), 'suspected_objects': suspects.copy()}
+
+        with (mock.patch('gpt_animeimage_denoise.workbench.documents.part_models_present', return_value=True),
+              mock.patch('gpt_animeimage_denoise.workbench.session.resolve_device', return_value='cpu'),
+              mock.patch('gpt_animeimage_denoise.fusion_models.FusionModels', return_value=self.models),
+              mock.patch.object(fusion_pipeline, 'fuse_evidence', side_effect=classify) as fuse,
+              mock.patch.object(fusion_pipeline, 'refine_regions', side_effect=lambda rgb, ev, reg, adapter, **_: reg),
+              mock.patch.object(fusion_pipeline, 'smooth_candidate', return_value=self.baseline)):
+            suspects[15, 15] = True
+            with Documents(workspace) as docs:
+                opened = docs.open(original, 'input.png')
+                doc = opened['id']
+                initial = ready(self, doc, opened['revision'], docs=docs)
+                edit = {'stage': 'range', 'tool': 'exclude', 'points': [[17, 18]], 'radius': 2}
+                updated = docs.update(doc, {'revision': initial['revision'], 'settings': initial['settings'],
+                                            'edits': [edit], 'cursor': 1})
+                previous = ready(self, doc, updated['revision'], docs=docs)
+                docs.pin(doc, previous['revision'])
+                pinned = docs.asset(doc, 'a', download=True)
+                first_overlay = docs.asset(doc, 'suspected_objects', revision=previous['revision'])
+
+            updates = (('new assignment', (22, 26)), ('no suspects', None))
+            for version, (implementation, point) in enumerate(updates, documents._ANALYSIS_VERSION + 1):
+                suspects[:] = False
+                if point is not None:
+                    suspects[point] = True
+                with (mock.patch.object(documents, '_ANALYSIS_VERSION', version),
+                      mock.patch.object(fusion_pipeline, '_implementation_hash', return_value=implementation),
+                      Documents(workspace) as reopened):
+                    queued = reopened.get(doc)
+                    self.assertEqual(queued['revision'], previous['revision'] + 1)
+                    current = ready(self, doc, queued['revision'], docs=reopened)
+                    self.assertEqual((current['edits'], current['cursor']), ([edit], 1))
+                    self.assertEqual(reopened.asset(doc, 'a', download=True), pinned)
+                    self.assertEqual(reopened.get(doc)['revision'], current['revision'])
+                    if point is None:
+                        with self.assertRaises(KeyError):
+                            reopened.asset(doc, 'suspected_objects', revision=current['revision'])
+                    else:
+                        overlay = reopened.asset(doc, 'suspected_objects', revision=current['revision'])
+                        self.assertNotEqual(overlay, first_overlay)
+                        mask = reopened._review_suspected_objects(doc, current['b'], None)
+                        np.testing.assert_array_equal(mask, suspects)
+                    previous = current
+            self.assertEqual(fuse.call_count, 3)
+
     def test_empty_model_directory_uses_whole_image_l0_and_matches_cli_export(self):
         from gpt_animeimage_denoise.cli import main
 

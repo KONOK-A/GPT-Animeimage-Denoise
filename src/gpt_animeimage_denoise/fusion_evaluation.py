@@ -56,7 +56,7 @@ def select_review_cases(manifest, count=12):
     return selected
 
 
-def segmentation_metrics(reference, prediction, objects, valid_mask=None):
+def segmentation_metrics(reference, prediction, objects, valid_mask=None, *, boundary_support=False):
     reference = np.asarray(reference);prediction = np.asarray(prediction);objects = np.asarray(objects)
     if reference.ndim != 2 or prediction.shape != reference.shape or objects.shape != reference.shape or objects.dtype != bool:
         raise ValueError('Expected aligned HxW references/predictions and bool objects')
@@ -70,6 +70,7 @@ def segmentation_metrics(reference, prediction, objects, valid_mask=None):
     people = valid & np.isin(reference,range(1,7));external = valid & (reference == 7)
     modules = {}
     radius = max(1,round(min(reference.shape)/2048*2))
+    interior = binary_erosion(valid, iterations=radius, border_value=0)
     for i,name in enumerate(NAMES[1:],1):
         gold=(reference==i)&valid;pred=(prediction==i)&valid
         tp=int((gold&pred).sum());fp=int((~gold&pred&valid).sum());fn=int((gold&~pred).sum())
@@ -77,7 +78,6 @@ def segmentation_metrics(reference, prediction, objects, valid_mask=None):
         # artificial boundary scores at the edge of the reviewed ROI itself.
         gb=gold&~binary_erosion(gold,iterations=radius,border_value=0)
         pb=pred&~binary_erosion(pred,iterations=radius,border_value=0)
-        interior=binary_erosion(valid,iterations=radius,border_value=0)
         gb &= interior;pb &= interior
         boundary_union=int((gb|pb).sum())
         modules[name]={'tp':tp,'fp':fp,'fn':fn,'support':int(gold.sum()),
@@ -87,6 +87,8 @@ def segmentation_metrics(reference, prediction, objects, valid_mask=None):
                        'f1':2*tp/(2*tp+fp+fn) if 2*tp+fp+fn else None,
                        'boundary_intersection':int((gb&pb).sum()),'boundary_union':boundary_union,
                        'boundary_iou':int((gb&pb).sum())/boundary_union if boundary_union else None}
+        if boundary_support:
+            modules[name]['gold_boundary_pixels'] = int(gb.sum())
     present=[m['f1'] for m in modules.values() if m['support'] and m['f1'] is not None]
     person_count=int(people.sum());object_count=int(external.sum())
     return {'scope':'approved reference ROI pixels only','valid_pixels':int(valid.sum()),
@@ -228,20 +230,38 @@ def load_reviewed_cases(review_manifest, split):
     selected=[c for c in document['cases'] if c['split']==split]
     require_approved_references(selected,split)
     _validate_review_document(document)
-    loaded=[]
-    for case in selected:
-        if _sha(case['source'])!=case['source_sha256']:raise ValueError('Reviewed source hash mismatch')
-        with Image.open(path.parent/case['reference_labels']) as stored:
-            if list(stored.size)!=case['size']:raise ValueError('Reviewed label dimensions mismatch')
-            labels=np.array(stored.convert('L'))
-        valid=np.zeros(labels.shape,bool)
-        for roi in case['rois']:
-            x0,y0,x1,y1=roi['xyxy']
-            if not(0<=x0<x1<=labels.shape[1] and 0<=y0<y1<=labels.shape[0]):raise ValueError('Reviewed ROI out of bounds')
-            valid[y0:y1,x0:x1]=True
-        if not valid.any():raise ValueError('No reviewed ROI coverage')
-        loaded.append((case,labels,valid))
-    return loaded
+    return [(case, *_read_reviewed_labels(path, case)) for case in selected]
+
+
+def _read_reviewed_labels(path, case):
+    if _sha(case['source'])!=case['source_sha256']:raise ValueError('Reviewed source hash mismatch')
+    with Image.open(path.parent/case['reference_labels']) as stored:
+        if list(stored.size)!=case['size']:raise ValueError('Reviewed label dimensions mismatch')
+        labels=np.array(stored.convert('L'))
+    valid=np.zeros(labels.shape,bool)
+    for roi in case['rois']:
+        x0,y0,x1,y1=roi['xyxy']
+        if not(0<=x0<x1<=labels.shape[1] and 0<=y0<y1<=labels.shape[0]):raise ValueError('Reviewed ROI out of bounds')
+        valid[y0:y1,x0:x1]=True
+    if not valid.any():raise ValueError('No reviewed ROI coverage')
+    return labels,valid
+
+
+def apply_review_runs(pixels, runs, allowed):
+    """Replay the ordered pixel edits from one approved ROI on a writable copy."""
+    if not isinstance(runs, list):
+        raise ValueError('Mask corrections must be a list of runs')
+    previous = 0
+    flattened = pixels.ravel()
+    for run in runs:
+        if not isinstance(run, list) or len(run) != 3 or not all(type(value) is int for value in run):
+            raise ValueError('Each correction requires integer [start, length, value]')
+        start, length, value = run
+        if not (previous <= start < start + length <= flattened.size) or value not in allowed:
+            raise ValueError('Invalid, overlapping or out-of-bounds correction')
+        flattened[start:start + length] = value
+        previous = start + length
+    return pixels
 
 
 def _validate_review_document(document):

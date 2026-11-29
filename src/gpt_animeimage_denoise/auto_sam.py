@@ -239,7 +239,8 @@ def _generated_prediction(proposals, shape):
             'stability': np.asarray(stability, np.float32)}
 
 
-def refine_regions(rgb, evidence, regions, models, policy=None):
+def refine_regions(rgb, evidence, regions, models, policy=None, *, valid_mask=None, original_rgb=None,
+                   source_alpha=None):
     """Refine up to 16 semantic tasks, then resolve supported unknown pixels."""
     rgb = np.asarray(rgb)
     if rgb.dtype != np.uint8 or rgb.shape != (*regions['person_labels'].shape, 3):
@@ -316,7 +317,14 @@ def refine_regions(rgb, evidence, regions, models, policy=None):
     if policy.get('outfit_reference') == 'm2f-white':
         from .semantic_repair import enforce_outfit_reference
         result = enforce_outfit_reference(result, policy)
-    if policy.get('unknown_resolution') == 'edge-guided':
+    resolution = policy['unknown_resolution']
+    if resolution in ('edge-guided', 'component-guided', 'contour-guided'):
         from .fusion import resolve_unknown_regions
+        if resolution == 'contour-guided':
+            return resolve_unknown_regions(rgb, evidence, result, policy, valid_mask=valid_mask,
+                                           original_rgb=original_rgb, source_alpha=source_alpha)
+        if resolution == 'component-guided':
+            return resolve_unknown_regions(rgb, evidence, result, policy,
+                                           valid_mask=valid_mask, original_rgb=original_rgb)
         return resolve_unknown_regions(rgb, evidence, result, policy)
     return _refresh_regions(result)

@@ -1,0 +1,7 @@
+{
+  "semantic_repair": "anchored",
+  "outfit_reference": "m2f-white",
+  "see_reference": "selective",
+  "part_cooperation": "guarded",
+  "unknown_resolution": "component-guided"
+}

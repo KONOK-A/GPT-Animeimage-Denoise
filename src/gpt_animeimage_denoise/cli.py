@@ -65,6 +65,8 @@ def main(argv=None):
     inventory.add_argument('--seed', type=int, default=20261107, help='Dataset split seed (defaults to %(default)s)')
     inventory.add_argument('--prior-seen', action='append', default=[],
                            help='Previously seen filename or task prefix (repeatable)')
+    inventory.add_argument('--files-from', type=Path,
+                           help='UTF-8 list of source-relative image paths to freeze, one per line')
 
     process = commands.add_parser('process', help='Denoise one image by part or over the whole image',
                                   description='Save result.png, weight.png, and report.json in a case directory.')
@@ -116,7 +118,9 @@ def main(argv=None):
         if args.command == 'inventory':
             from .dataset import prepare_dataset
 
-            result = prepare_dataset(args.input, args.out, args.seed, prior_seen_names=args.prior_seen)
+            names = args.files_from.read_text(encoding='utf-8-sig').splitlines() if args.files_from else None
+            result = prepare_dataset(args.input, args.out, args.seed, prior_seen_names=args.prior_seen,
+                                     relative_paths=names)
             print(json.dumps(result['summary'], ensure_ascii=False, indent=2))
             return 0
 

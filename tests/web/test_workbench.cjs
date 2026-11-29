@@ -67,6 +67,9 @@ function deferred() {
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
+function reviewGroup(id, bbox, priority = true) {
+  return { id, bbox, priority, pixels: 25, reasons: priority ? ['group_area'] : [] };
+}
 function harness({ theme, prefersDark = false, prefersReducedMotion = false, compactViewport = false, draftLink } = {}) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const nodes = {};
@@ -101,6 +104,7 @@ function harness({ theme, prefersDark = false, prefersReducedMotion = false, com
   const frames = [];
   const api = { requests: [], workers: [], timers: [], beforeOpen: null, beforeEdit: null, beforeDecode: null, beforeSam: null,
     beforeChanges: null, beforeSettings: null, changeCounts: { added: 0, removed: 0, stronger: 0, weaker: 0, reclassified: 0 },
+    reviewGroups: [], reviewGroupsStatus: 200, beforeReviewGroups: null,
     changeCountsByStage: {}, changedParts: [], exportCount: 0, beforeReveal: null, revealError: null,
     manualFrames: false, beforeMagnetic: null, magneticStatus: 200,
     frame: () => { for (const callback of frames.splice(0)) callback(); },
@@ -186,6 +190,15 @@ function harness({ theme, prefersDark = false, prefersReducedMotion = false, com
         await (typeof api.beforeChanges === 'function' ? api.beforeChanges(stage) : api.beforeChanges);
         return response({ revision, stage, counts, overlay: Object.values(counts).some(Boolean) ? 'data:image/png;base64,AAAA' : null,
           ...(stage === 'parts' ? { parts: api.changedParts } : {}) });
+      }
+      if (route.includes('/review-groups?revision=')) {
+        const revision = Number(new URLSearchParams(route.split('?')[1]).get('revision'));
+        const groups = api.reviewGroups, status = api.reviewGroupsStatus;
+        const selection = doc.selection_preview ?? doc.b;
+        const selectionRevision = selection?.selection_revision ?? doc.selection_revision ?? 0;
+        await (typeof api.beforeReviewGroups === 'function' ? api.beforeReviewGroups(route) : api.beforeReviewGroups);
+        return response({ revision, selection_revision: selectionRevision, component_count: groups.length,
+          group_count: groups.length, focus_count: groups.filter(group => group.priority).length, groups }, status);
       }
       if (route.includes('view=magnetic_source')) {
         await api.beforeMagnetic;
@@ -2148,8 +2161,9 @@ test('explains brush behavior and only shows feedback for the latest completed s
   assert.match(h.elements.get('stroke-feedback').textContent, /没有手动标记/);
 });
 
-test('待确认图层按需加载，并在两个范围视图之间复用', async () => {
+test('旧版待确认全量图层可显式打开，并在两个编辑视图间复用', async () => {
   const h = harness();
+  h.api.reviewGroupsStatus = 404;
   await tick();
   await h.run('openFile(file)');
   h.api.mutate({ status: 'ready', b: { revision: 0, images: { unknown: true } } });
@@ -2172,6 +2186,9 @@ test('待确认图层按需加载，并在两个范围视图之间复用', async
   const unknownEye = h.elements.get('part-targets').children.flatMap(row => row.children)
     .find(button => button.dataset.showPart === 'unknown');
   assert.equal(toggle.hidden, true);
+  assert.equal(h.elements.get('unknown-legend').hidden, true, '重点模式不可用时不绘制旧版全量斜纹');
+  h.elements.get('review-all').click();
+  assert.equal(h.elements.get('unknown-legend').hidden, false);
   unknownEye.click();
   assert.equal(h.elements.get('unknown-legend').hidden, true);
   unknownEye.click();
@@ -2181,6 +2198,149 @@ test('待确认图层按需加载，并在两个范围视图之间复用', async
   h.run("selectView('compare')");
   assert.equal(toggle.hidden, true);
   assert.equal(h.elements.get('unknown-legend').hidden, true);
+});
+
+test('待确认默认只绘制重点，定位和查看全部不会改动选区或成品', async () => {
+  const h = harness(), { api, elements } = h;
+  const decodeFocus = deferred();
+  api.reviewGroups = [reviewGroup('eye', [18, 26, 32, 30]), reviewGroup('object', [401, 59, 470, 70]),
+    reviewGroup('small', [500, 402, 502, 405], false)];
+  api.beforeDecode = src => src.includes('view=unknown_focus') ? decodeFocus.promise : null;
+  await tick();
+  await h.run('openFile(file)');
+  api.mutate({ revision: 8, selection_revision: 3, status: 'ready',
+    b: { revision: 8, selection_revision: 3, images: { unknown: true, parts_overlay: true, weight_overlay: true } } });
+  await h.run('pollDocument()');
+  await tick();
+  h.run("selectMode('range')");
+  await tick();
+  assert.equal(elements.get('part-review').hidden, true);
+  assert.equal(elements.get('unknown-legend').hidden, false);
+  assert.equal(api.requests.some(({ route }) => route.includes('/review-groups?')), false);
+  h.run("selectMode('parts'); selectTool('lasso')");
+  await tick();
+  assert.equal(elements.get('review-focus')['aria-pressed'], 'true');
+  assert.equal(elements.get('review-focus').textContent, '重点 2');
+  assert.equal(elements.get('review-all').textContent, '全部 3');
+  assert.equal(elements.get('unknown-legend').hidden, true, '缓存中的全量斜纹不应在重点图解码前闪现');
+  assert.equal(api.requests.filter(({ route }) => route.includes('view=unknown_focus&revision=8')).length, 1);
+  decodeFocus.resolve();
+  await tick();
+  assert.equal(elements.get('unknown-legend').hidden, false);
+  assert.match(elements.get('unknown-legend-label').textContent, /重点/);
+
+  const draft = h.run('JSON.stringify(state.draft)'), canExport = !elements.get('download').disabled;
+  const writes = () => api.requests.filter(({ args }) => args.method === 'POST').length;
+  const writeCount = writes();
+  assert.equal(elements.get('review-previous').disabled, true);
+  elements.get('review-next').click();
+  assert.equal(h.run('state.partReview.group.id'), 'eye');
+  assert.equal(elements.get('review-locate').textContent, '1 / 2');
+  assert.ok(h.run('Math.abs(layout().x + 25 * layout().scale - layout().width / 2) < 1e-9'));
+  elements.get('review-next').click();
+  assert.equal(h.run('state.partReview.group.id'), 'object');
+  assert.equal(elements.get('review-next').disabled, true);
+  elements.get('review-all').click();
+  assert.equal(elements.get('review-all')['aria-pressed'], 'true');
+  assert.doesNotMatch(elements.get('unknown-legend-label').textContent, /重点/);
+  elements.get('review-next').click();
+  assert.equal(h.run('state.partReview.group.id'), 'small');
+  assert.equal(elements.get('review-locate').textContent, '3 / 3');
+  elements.get('review-previous').click();
+  assert.equal(h.run('state.partReview.group.id'), 'object');
+  h.run('state.panX = 1000');
+  elements.get('review-locate').click();
+  assert.ok(h.run('Math.abs(layout().x + 435.5 * layout().scale - layout().width / 2) < 1e-9'));
+  elements.get('review-focus').click();
+  assert.equal(elements.get('review-locate').textContent, '2 / 2');
+  assert.equal(h.run('state.tool'), 'lasso');
+  assert.equal(h.run('state.view'), 'parts');
+  assert.equal(h.run('JSON.stringify(state.draft)'), draft);
+  assert.equal(!elements.get('download').disabled, canExport);
+  assert.equal(writes(), writeCount);
+});
+
+test('待确认组在分区预览发布后更新，丢弃迟到的组及撤销前的定位', async () => {
+  const h = harness(), { api, elements } = h;
+  const oldGroups = deferred();
+  api.beforeReviewGroups = route => route.endsWith('revision=0') ? oldGroups.promise : null;
+  api.reviewGroups = [reviewGroup('old', [6, 6, 10, 10])];
+  await tick();
+  await h.run('openFile(file)');
+  api.mutate({ status: 'ready', b: { revision: 0, images: { unknown: true } } });
+  await h.run('pollDocument()');
+  h.run("selectMode('parts')");
+  assert.match(elements.get('review-group-status').textContent, /正在读取/);
+  const edit = { stage: 'parts', tool: 'classify', module: 'hair', points: [[20, 20]], radius: 10 };
+  api.mutate({ revision: 1, selection_revision: 1, status: 'running', edits: [edit], cursor: 1 });
+  await h.run('pollDocument()');
+  assert.match(elements.get('review-group-status').textContent, /等待当前分区/);
+  assert.equal(elements.get('unknown-legend').hidden, true);
+  api.reviewGroups = [reviewGroup('new', [50, 58, 57, 60]), reviewGroup('other', [210, 206, 212, 210], false)];
+  api.mutate({ selection_preview: { revision: 1, selection_revision: 1, images: { unknown: true } } });
+  await h.run('pollDocument()');
+  await tick();
+  elements.get('review-locate').click();
+  oldGroups.resolve();
+  await tick();
+  assert.equal(h.run('state.partReview.group.id'), 'new');
+  assert.equal(elements.get('review-all').textContent, '全部 2');
+  assert.equal(elements.get('unknown-legend').hidden, false);
+
+  elements.get('undo').click();
+  assert.equal(h.run('state.draft.cursor'), 0);
+  assert.equal(h.run('state.partReview.group'), null);
+  assert.equal(elements.get('review-group-nav').hidden, true);
+  assert.equal(elements.get('unknown-legend').hidden, true);
+  await h.run('saveDraft()');
+  assert.equal(api.requests.some(({ route }) => route.includes('/review-groups?revision=2')), false);
+  api.reviewGroups = [];
+  api.mutate({ selection_revision: 2, selection_preview: { revision: 2, selection_revision: 2, images: {} } });
+  await h.run('pollDocument()');
+  await tick();
+  assert.equal(elements.get('review-focus').textContent, '重点 0');
+  assert.equal(elements.get('review-all').textContent, '全部 0');
+  assert.equal(elements.get('review-group-status').textContent, '无待确认区域');
+  assert.equal(elements.get('review-group-nav').hidden, true);
+  assert.equal(api.requests.some(({ route }) => route.includes('view=unknown_focus&revision=2')), false);
+});
+
+test('切换图片重置待确认范围，同版本号的旧响应和 409 不会挂到新图', async () => {
+  const h = harness(), { api, elements } = h;
+  const oldGroups = deferred();
+  api.beforeReviewGroups = route => route.startsWith('/api/documents/source/') ? oldGroups.promise : null;
+  api.reviewGroups = [reviewGroup('source', [0, 0, 5, 5])];
+  await tick();
+  await h.run('openFile(file)');
+  api.mutate({ status: 'ready', b: { revision: 0, images: { unknown: true } } });
+  await h.run('pollDocument()');
+  h.run("selectMode('parts')");
+  elements.get('review-all').click();
+  api.mutate({ id: 'second' });
+  api.reviewGroupsStatus = 409;
+  await h.run('openFile(file)');
+  h.run("selectMode('parts')");
+  await tick();
+  assert.equal(elements.get('review-focus')['aria-pressed'], 'true');
+  assert.equal(elements.get('review-group-status').textContent, '分区已过期');
+  assert.equal(elements.get('unknown-legend').hidden, true);
+  oldGroups.resolve();
+  await tick();
+  assert.equal(elements.get('review-group-status').textContent, '分区已过期');
+  assert.equal(h.run('state.partReview.data'), null);
+  api.reviewGroupsStatus = 200;
+  api.reviewGroups = [reviewGroup('second', [55, 50, 58, 64], false)];
+  elements.get('review-retry').click();
+  await tick();
+  assert.equal(elements.get('review-group-status').textContent, '无重点组');
+  assert.equal(elements.get('review-focus').textContent, '重点 0');
+  assert.equal(elements.get('review-all').textContent, '全部 1');
+  assert.equal(elements.get('review-group-nav').hidden, true);
+  elements.get('review-all').click();
+  await tick();
+  assert.equal(elements.get('unknown-legend').hidden, false);
+  elements.get('review-locate').click();
+  assert.equal(h.run('state.partReview.group.id'), 'second');
 });
 
 test('新范围笔画补选待确认时保留分类，且可撤销', async () => {
@@ -2778,6 +2938,7 @@ test('part eyes hide independently of classification and ignore outdated filtere
 
 test('Ctrl-click isolates a part and restores the previous visibility on a second click', async () => {
   const h = harness();
+  h.api.reviewGroups = [reviewGroup('focus', [0, 0, 5, 5])];
   await tick();
   await h.run('openFile(file)');
   h.api.mutate({ status: 'ready', b: { revision: 0, images: { parts_overlay: true, unknown: true } } });
@@ -2798,11 +2959,13 @@ test('Ctrl-click isolates a part and restores the previous visibility on a secon
   assert.deepEqual(visible(), ['hair']);
   assert.match(h.run("visibleImage('parts').src"), /hide=background%2Ceyes%2Cface%2Cmouth%2Cobject%2Coutfit%2Cskin%2Cunknown$/);
   assert.equal(h.elements.get('unknown-legend').hidden, true);
+  assert.equal(h.elements.get('part-review').hidden, true);
 
   unknown.fire('click', { ctrlKey: true });
   await tick();
   assert.deepEqual(visible(), ['unknown']);
   assert.equal(h.elements.get('unknown-legend').hidden, false);
+  assert.equal(h.elements.get('part-review').hidden, false);
   unknown.fire('click', { ctrlKey: true });
   await tick();
   assert.deepEqual(visible(), previous);

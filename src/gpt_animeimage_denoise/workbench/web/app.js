@@ -76,7 +76,7 @@ const scopeButtons = [...document.querySelectorAll('[data-scope]')];
 const rangeRows = [];
 const numberFields = ['strength', 'l0', 'downscale', 'sigma', 'restoration_gain', 'structure_protection'];
 const MASK_VIEWS = ['weight', 'parts', 'suspected_objects'];
-const SELECTION_ASSETS = [...MASK_VIEWS, 'highlight', 'background_overlay', 'unknown'];
+const SELECTION_ASSETS = [...MASK_VIEWS, 'highlight', 'background_overlay', 'unknown', 'unknown_focus'];
 const CHANGE_CATEGORIES = { parts: ['reclassified'], range: ['added', 'removed', 'stronger', 'weaker'] };
 const RANGE_VIEWS = [...MASK_VIEWS, 'changes'];
 const MAGNETIC_PIN_DISTANCE = 48;
@@ -111,6 +111,7 @@ const state = {
   leftReference: 'a',
   mode: 'review', tool: 'pan', brushSized: false, peek: false, keyboardPeek: false, space: false, gesture: null, cursor: null, polygon: [],
   sam: null, magnetic: null, showUnknown: true, pendingUnknownResolution: null,
+  partReview: { filter: 'focus', data: null, error: null, group: null },
   changesErrors: new Map(), appliedHistory: null, historyLocation: null, historyDisplayKey: '', partFrame: null,
   displayedResult: null, awaitingFirstResult: false, pinFeedback: null, exportNotice: null,
   part: 'hair', protectedParts: new Set(), rangeProtectedParts: new Set(),
@@ -161,8 +162,29 @@ function assetSnapshot(view) {
 const viewAvailable = view => (view !== 'suspected_objects' && view !== 'unknown') || Boolean(selectionPreview()?.images?.[view]);
 const unknownOverlayAvailable = () => editingMask() && (state.view === 'parts' || state.view === 'weight')
   && viewAvailable('unknown');
-const unknownOverlayVisible = () => unknownOverlayAvailable()
-  && (state.view === 'parts' ? !state.hiddenParts.has('unknown') : state.showUnknown);
+const partReviewVisible = () => state.mode === 'parts' && state.view === 'parts' && !state.hiddenParts.has('unknown');
+function partReviewSelection() {
+  const preview = selectionPreview();
+  if (preview && preview.revision === state.doc.revision && !state.dirty && !state.save && !state.conflict && !state.switchingProfile) {
+    return preview;
+  }
+  return null;
+}
+function partReviewData() {
+  const data = state.partReview.data;
+  return data && data.revision === partReviewSelection()?.revision ? data : null;
+}
+function partReviewGroups() {
+  const data = partReviewData();
+  return (state.partReview.filter === 'focus' ? data?.focus : data?.groups) ?? [];
+}
+function unknownOverlayView() {
+  if (state.view === 'weight') return state.showUnknown && unknownOverlayAvailable() ? 'unknown' : null;
+  if (!partReviewVisible() || !partReviewSelection()) return null;
+  const data = partReviewData();
+  if (state.partReview.filter === 'focus') return data?.focus_count ? 'unknown_focus' : null;
+  return data?.group_count !== 0 && unknownOverlayAvailable() ? 'unknown' : null;
+}
 const pendingKey = id => 'gaid-pending-' + id;
 const protectionKey = id => 'gaid-part-protection-' + id;
 const rangeProtectionKey = id => 'gaid-range-protection-' + id;
@@ -501,6 +523,36 @@ function updateSamControls() {
   byId('sam-apply').textContent = removingPart ? '移出' + part : classifying ? '归为' + part : '应用选区';
   if (byId('sam-status').textContent !== text) byId('sam-status').textContent = text;
 }
+function updatePartReviewControls() {
+  const panel = byId('part-review');
+  panel.hidden = !partReviewVisible();
+  if (panel.hidden) return;
+  const review = state.partReview, data = partReviewData(), preview = partReviewSelection();
+  const error = review.error && review.error.revision === preview?.revision ? review.error : null;
+  for (const [filter, label, count] of [['focus', '重点', data?.focus_count], ['all', '全部', data?.group_count]]) {
+    const button = byId('review-' + filter);
+    button.textContent = count === undefined ? label : label + ' ' + count.toLocaleString('zh-CN');
+    button.setAttribute('aria-pressed', String(review.filter === filter));
+  }
+  const groups = partReviewGroups(), index = groups.indexOf(review.group);
+  byId('review-group-nav').hidden = !groups.length;
+  const locked = Boolean(state.gesture || state.sam?.busy || originalPreviewActive());
+  byId('review-previous').disabled = locked || index < 1;
+  byId('review-next').disabled = locked || index === groups.length - 1;
+  const locate = byId('review-locate');
+  locate.disabled = locked || !groups.length;
+  locate.textContent = index === -1 ? '定位' : (index + 1) + ' / ' + groups.length;
+  const locateLabel = '定位第 ' + (Math.max(0, index) + 1) + ' 组';
+  locate.title = locateLabel;
+  locate.setAttribute('aria-label', locateLabel);
+  const message = error ? (error.status === 409 ? '分区已过期' : '组数据不可用')
+    : !data ? (preview ? '正在读取…' : '等待当前分区…')
+      : !data.group_count ? '无待确认区域' : !groups.length ? '无重点组' : '';
+  const status = byId('review-group-status');
+  status.hidden = !message;
+  if (status.textContent !== message) status.textContent = message;
+  byId('review-retry').hidden = !error;
+}
 function updateControls() {
   const canEdit = Boolean(state.doc && state.draft && !state.opening && !state.switchingProfile && state.sam?.busy !== 'apply');
   const inspecting = maskInspectionView(), blocked = maskEditsBlocked();
@@ -614,6 +666,7 @@ function updateControls() {
   const unknownToggle = byId('show-unknown');
   unknownToggle.hidden = state.view !== 'weight' || !unknownOverlayAvailable();
   unknownToggle.setAttribute('aria-pressed', String(state.showUnknown));
+  updatePartReviewControls();
   byId('edit-inspector').hidden = !rangeMode || inspecting;
   byId('range-history').hidden = !rangeMode;
   for (const mode of Object.keys(nodeNames)) byId(mode + '-inspector').hidden = state.mode !== mode || inspecting;
@@ -764,6 +817,12 @@ function historyGeometry(index) {
   const edit = history?.[index];
   return edit?.tool === 'resolve_unknown' ? history[index - 1] : edit;
 }
+function centerCanvasBounds([left, top, right, bottom], scale) {
+  state.fit = false;
+  state.zoom = scale;
+  state.panX = (state.file.width - left - right) / 2 * scale;
+  state.panY = (state.file.height - top - bottom) / 2 * scale;
+}
 function locateHistory(index) {
   const box = layout(), edit = historyGeometry(index);
   if (!box || !edit?.points?.length || index >= state.draft.cursor) return;
@@ -774,14 +833,42 @@ function locateHistory(index) {
     const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
     const padding = 90 + 2 * (edit.radius || 0);
     const next = Math.min(1.5, box.width / (right - left + padding), box.height / (bottom - top + padding));
-    state.fit = false;
-    state.zoom = Math.max(box.scale, next);
-    state.panX = (state.file.width - left - right) / 2 * state.zoom;
-    state.panY = (state.file.height - top - bottom) / 2 * state.zoom;
+    centerCanvasBounds([left, top, right, bottom], Math.max(box.scale, next));
+    state.partReview.group = null;
     state.historyLocation = index;
   }
   stage.focus({ preventScroll: true });
   refresh();
+}
+function locateReviewGroup(step = 0) {
+  if (!partReviewVisible() || state.gesture || state.sam?.busy || originalPreviewActive()) return;
+  const box = layout(), groups = partReviewGroups();
+  const index = groups.indexOf(state.partReview.group);
+  const group = groups[step === 0 ? Math.max(index, 0) : index + step];
+  if (!box || !group) return;
+  const [left, top, right, bottom] = group.bbox;
+  const next = Math.min(3, box.width / (right - left + 90), box.height / (bottom - top + 90));
+  centerCanvasBounds(group.bbox, next);
+  state.historyLocation = null;
+  state.partReview.group = group;
+  refresh();
+}
+function strokeLocation() {
+  ctx.lineWidth = 3; ctx.strokeStyle = '#171c25'; ctx.stroke();
+  ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5; ctx.strokeStyle = '#f5f0fa'; ctx.stroke();
+}
+function drawReviewLocation(box) {
+  const group = state.partReview.group;
+  if (!group || !partReviewVisible() || !partReviewData() || originalPreviewActive() || state.sam || state.gesture?.edit) return;
+  const [left, top, right, bottom] = group.bbox;
+  const width = (right - left) * box.scale, height = (bottom - top) * box.scale;
+  const marginX = Math.max(2, (10 - width) / 2), marginY = Math.max(2, (10 - height) / 2);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(box.x + left * box.scale - marginX, box.y + top * box.scale - marginY,
+    width + 2 * marginX, height + 2 * marginY);
+  strokeLocation();
+  ctx.restore();
 }
 function drawHistoryLocation(box) {
   if (state.historyLocation === null || !editingMask() || originalPreviewActive() || state.sam) return;
@@ -798,8 +885,7 @@ function drawHistoryLocation(box) {
     for (const point of rest) ctx.lineTo(...screen(point));
     if (edit.shape === 'polygon') ctx.closePath();
   } else ctx.arc(x, y, Math.max(4, (edit.radius || 3) * box.scale), 0, Math.PI * 2);
-  ctx.lineWidth = 3; ctx.strokeStyle = '#171c25'; ctx.stroke();
-  ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5; ctx.strokeStyle = '#f5f0fa'; ctx.stroke();
+  strokeLocation();
   ctx.restore();
 }
 function draw() {
@@ -809,7 +895,7 @@ function draw() {
   byId('history-location-label').hidden = !box || state.historyLocation === null || !editingMask() || peek || Boolean(state.sam);
   const maskView = MASK_VIEWS.includes(state.view), suspectedView = state.view === 'suspected_objects';
   const diffView = state.view === 'changes';
-  const unknown = state.images.get('unknown'), base = viewAsset(state.view);
+  const unknownView = unknownOverlayView(), unknown = state.images.get(unknownView), base = viewAsset(state.view);
   const allPartsHidden = state.view === 'parts' && state.hiddenParts.size === state.options?.modules.length + 2;
   byId('overlay-legend').hidden = !box || peek || !maskView || suspectedView || allPartsHidden
     || (state.view === 'weight' && !base?.image);
@@ -823,9 +909,12 @@ function draw() {
   byId('suspected-objects-legend').hidden = peek || !suspectedView || !visibleImage('suspected_objects');
   byId('part-changes-legend').hidden = !box || peek || !diffView || state.mode !== 'parts' || !base?.parts?.length;
   byId('range-changes-legend').hidden = !box || peek || !diffView || state.mode !== 'range' || !base?.image;
-  const showUnknown = Boolean(box && !peek && unknownOverlayVisible()
-    && unknown && unknown.revision === base?.revision);
+  const showUnknown = Boolean(box && !peek && unknown && unknown.revision === base?.revision);
   byId('unknown-legend').hidden = !showUnknown;
+  if (showUnknown) {
+    const label = unknownView === 'unknown_focus' ? '重点待确认 · 默认保留' : '待确认 · 默认保留';
+    if (byId('unknown-legend-label').textContent !== label) byId('unknown-legend-label').textContent = label;
+  }
   const underlay = byId('art-underlay');
   underlay.hidden = !box;
   const divider = byId('divider'), badges = byId('compare-badges');
@@ -933,6 +1022,7 @@ function draw() {
     ctx.restore();
   }
   drawHistoryLocation(box);
+  drawReviewLocation(box);
   const zoom = Math.round(box.scale * 100) + '%';
   if (byId('zoom-level').textContent !== zoom) byId('zoom-level').textContent = zoom;
   drawMagneticLayer(box);
@@ -1041,6 +1131,45 @@ function loadChanges() {
   });
   state.loading.set(key, promise);
 }
+function loadPartReview() {
+  const preview = partReviewSelection();
+  if (!partReviewVisible() || !preview) return;
+  const { revision } = preview, epoch = state.epoch, review = state.partReview;
+  const selectionRevision = preview.selection_revision ?? state.doc.selection_revision;
+  const key = 'review-groups:' + revision;
+  if (partReviewData() || state.loading.has(key) || review.error?.revision === revision) return;
+  const current = () => epoch === state.epoch && partReviewSelection()?.revision === revision;
+  const promise = request(route('/review-groups?revision=' + revision)).then(reply => reply.json()).then(value => {
+    if (!current()) return;
+    const { groups, group_count: total, focus_count: focusCount } = value;
+    const { width, height } = state.file;
+    if (value.revision !== revision || !Number.isSafeInteger(value.selection_revision)
+        || (selectionRevision !== undefined && value.selection_revision !== selectionRevision) || !Array.isArray(groups)
+        || total !== groups.length || groups.some(({ bbox, priority }) => !Array.isArray(bbox) || bbox.length !== 4
+          || !bbox.every(Number.isSafeInteger) || bbox[0] < 0 || bbox[1] < 0 || bbox[2] > width || bbox[3] > height
+          || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] || typeof priority !== 'boolean')) {
+      throw new Error('待确认组数据无效。');
+    }
+    const focus = groups.filter(group => group.priority);
+    if (focus.length !== focusCount) throw new Error('待确认组计数无效。');
+    review.data = { ...value, focus };
+    if (partReviewVisible()) { ensureAssets(); refresh(); }
+  }).catch(error => {
+    if (!current()) return;
+    review.error = { revision, status: error.status };
+    if (partReviewVisible()) refresh();
+  }).finally(() => {
+    if (state.loading.get(key) === promise) state.loading.delete(key);
+  });
+  state.loading.set(key, promise);
+}
+function selectReviewFilter(filter) {
+  if (!partReviewVisible() || state.partReview.filter === filter) return;
+  state.partReview.filter = filter;
+  if (filter === 'focus' && !state.partReview.group?.priority) state.partReview.group = null;
+  ensureAssets();
+  refresh();
+}
 function ensureAssets() {
   if (!state.doc || state.mode === 'flow') return;
   loadAsset('original', 'normalized');
@@ -1058,7 +1187,9 @@ function ensureAssets() {
       loadAsset('background_overlay', preview.revision);
     }
   }
-  if (unknownOverlayVisible()) loadAsset('unknown', preview.revision);
+  loadPartReview();
+  const unknown = unknownOverlayView();
+  if (unknown) loadAsset(unknown, preview.revision);
   if (state.view === 'changes') loadChanges();
 }
 const graphViews = { source: 'original', parts: 'parts', range: 'weight', effect: 'candidate', result: 'b' };
@@ -1257,7 +1388,10 @@ function installDraft(doc) {
   syncSettings();
 }
 function applyMetadata(doc) {
-  if (state.sam && state.doc?.revision !== doc.revision) state.sam.preview = null;
+  if (state.doc?.revision !== doc.revision) {
+    if (state.sam) state.sam.preview = null;
+    state.partReview.data = state.partReview.error = state.partReview.group = null;
+  }
   const wasAwaiting = awaitingProfile();
   state.doc = doc;
   state.pollEtag = null;
@@ -1350,6 +1484,7 @@ function beginDocumentChange() {
   leaveMagnetic();
   state.gesture = state.cursor = null;
   state.showUnknown = true;
+  state.partReview = { filter: 'focus', data: null, error: null, group: null };
   state.hiddenParts = new Set();
   state.partIsolation = null;
   state.changesErrors.clear();
@@ -1528,6 +1663,7 @@ function edited(delay = 180) {
   state.dirty = true;
   state.saveFailed = false;
   state.historyLocation = null;
+  state.partReview.group = null;
   state.saveDelay = delay;
   hideNotice();
   persistPending();
@@ -2817,7 +2953,7 @@ byId('conflict-remote').addEventListener('click', () => {
   state.conflict = null;
   state.dirty = state.saveFailed = false;
   hideNotice();
-  persistPending(); refresh();
+  persistPending(); ensureAssets(); refresh();
 });
 for (const button of viewButtons) button.addEventListener('click', () => selectView(button.dataset.view));
 byId('show-manual-changes').addEventListener('click', () => selectView('changes'));
@@ -2830,6 +2966,16 @@ byId('show-unknown').addEventListener('click', () => {
   if (state.view !== 'weight' || !unknownOverlayAvailable()) return;
   state.showUnknown = !state.showUnknown;
   ensureAssets();
+  refresh();
+});
+byId('review-focus').addEventListener('click', () => selectReviewFilter('focus'));
+byId('review-all').addEventListener('click', () => selectReviewFilter('all'));
+byId('review-previous').addEventListener('click', () => locateReviewGroup(-1));
+byId('review-next').addEventListener('click', () => locateReviewGroup(1));
+byId('review-locate').addEventListener('click', () => locateReviewGroup());
+byId('review-retry').addEventListener('click', () => {
+  state.partReview.error = null;
+  loadPartReview();
   refresh();
 });
 byId('include-unknown-stroke').addEventListener('click', () => resolveUnknownStroke());

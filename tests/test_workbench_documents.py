@@ -55,6 +55,7 @@ class DocumentsTest(unittest.TestCase):
         draft = self.workspace / 'documents' / doc / 'draft.json'
         stored = json.loads(draft.read_text(encoding='utf-8'))
         stored.pop('profile', None)
+        stored['_analysis_version'] = 5
         draft.write_text(json.dumps(stored), encoding='utf-8')
 
         with patch.dict(os.environ, GPT_ANIMEIMAGE_DENOISE_MODEL_DIR=str(self.workspace / 'missing')), \
@@ -648,6 +649,42 @@ class DocumentsTest(unittest.TestCase):
         with self.assertRaises(RevisionConflict):
             self.docs.asset(doc, 'unknown', revision=before['revision'])
 
+    def test_legacy_suspect_overlay_keeps_ambiguous_contact_in_review_only(self):
+        from gpt_animeimage_denoise.workbench import documents
+
+        tint = documents._SUSPECTED_TINT
+        values = np.broadcast_to(np.arange(256, dtype=np.uint8)[:, None], (256, 3))
+        mixed = documents._overlay(values, tint, documents._SUSPECTED_OVERLAY_OPACITY)
+        np.testing.assert_array_equal(mixed == values, values == tint)
+
+        self.unknown[12, [5, 10, 15, 20]] = True
+        self.rgb[11, [5, 10]] = tint
+        self.suspected_objects = np.zeros_like(self.unknown)
+        self.suspected_objects[11, [5, 15]] = True
+        source = BytesIO()
+        Image.fromarray(np.dstack((self.rgb, self.alpha))).save(source, 'PNG', icc_profile=b'fixture-icc')
+        uploaded = self.docs.open(source.getvalue(), 'legacy-suspect.png')
+        doc, revision = uploaded['id'], uploaded['revision']
+        ready = self.ready(doc, revision)
+
+        def contact_positions(docs):
+            return {item['bbox'][0] for item in docs.review_groups(doc, revision)['groups']
+                    if 'object_contact' in item['reasons']}
+
+        self.assertEqual(contact_positions(self.docs), {5, 15})
+        published = {view: self.docs.asset(doc, view, revision=revision) for view in ('b', 'labels', 'weight_overlay')}
+        self.docs.close()
+        folder = self.docs.root / doc
+        token = ready['b']['suspected_asset']
+        draft = folder / 'draft.json'
+        state = json.loads(draft.read_text(encoding='utf-8'))
+        state['b'].pop('suspected_asset')
+        draft.write_text(json.dumps(state), encoding='utf-8')
+        (folder / f'suspected-objects-{token}.png').rename(folder / f"suspected-objects-{state['_analysis_version']}.png")
+        with Documents(self.workspace) as reopened:
+            self.assertEqual(contact_positions(reopened), {5, 10, 15})
+            self.assertEqual({view: reopened.asset(doc, view, revision=revision) for view in published}, published)
+
     def test_resolve_unknown_requires_acknowledged_adjacent_brush_and_replays_on_undo(self):
         self.unknown[12, 14] = True
         state = self.docs.open(self.content.getvalue(), 'sample.png')
@@ -750,11 +787,11 @@ class DocumentsTest(unittest.TestCase):
         path = folder / 'draft.json'
         draft = json.loads(path.read_text(encoding='utf-8'))
         draft['_analysis_version'] = 3
+        token = draft['b'].pop('suspected_asset')
+        draft['a'].pop('suspected_asset')
         path.write_text(json.dumps(draft), encoding='utf-8')
         previous_overlay = folder / 'suspected-objects-3.png'
-        latest_overlay = next(folder.glob('suspected-objects-*.png'))
-        if latest_overlay != previous_overlay:
-            latest_overlay.rename(previous_overlay)
+        (folder / f'suspected-objects-{token}.png').rename(previous_overlay)
         self.unknown[12, 14] = False
         self.objects[12, 14] = True
         self.suspected_objects[12, 14] = False

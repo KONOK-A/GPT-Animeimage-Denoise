@@ -1,7 +1,7 @@
 from base64 import b64decode
 from contextlib import closing
 from http.client import HTTPConnection
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,78 @@ from PIL import Image
 
 
 class WorkbenchStartupTest(unittest.TestCase):
+    def test_cli_ui_uses_one_workspace(self):
+        from contextlib import redirect_stderr
+
+        from gpt_animeimage_denoise.cli import main
+
+        with patch('gpt_animeimage_denoise.workbench.launch_workbench', return_value=0) as launch:
+            self.assertEqual(main(['ui', '--no-browser', '--port', '3456']), 0)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                main(['ui', '--policy', 'contour.json'])
+        self.assertEqual(error.exception.code, 2)
+        launch.assert_called_once_with(port=3456, open_browser=False)
+
+    def test_workbench_uses_one_workspace_for_contour_analysis_and_saved_preferences(self):
+        from gpt_animeimage_denoise import fusion_pipeline
+        from gpt_animeimage_denoise.workbench import create_server
+        from test_fusion_pipeline import Models, regions
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / 'workbench'
+            image = BytesIO()
+            Image.new('RGB', (40, 32), (96, 96, 96)).save(image, 'PNG')
+            models = Models()
+            models.release = Mock()
+
+            with (patch.dict(os.environ, GAID_WORKBENCH_SETTINGS=str(root / 'settings.json')),
+                  create_server(workspace) as workbench,
+                  patch('gpt_animeimage_denoise.workbench.documents.part_models_present', return_value=True),
+                  patch('gpt_animeimage_denoise.workbench.session.resolve_device', return_value='cpu'),
+                  patch('gpt_animeimage_denoise.fusion_models.FusionModels', return_value=models),
+                  patch.object(fusion_pipeline, 'fuse_evidence', side_effect=regions) as fuse,
+                  patch.object(fusion_pipeline, 'refine_regions', side_effect=lambda rgb, ev, reg, adapter, **_: reg),
+                  patch.object(fusion_pipeline, 'smooth_candidate', return_value=np.full((32, 40, 3), .4, np.float32))):
+                workbench.documents.change_preferences({'theme': 'dark'})
+                launch = Thread(target=workbench.serve_forever, daemon=True)
+                launch.start()
+                try:
+                    self.assertEqual(workbench.documents.workspace, workspace.resolve())
+                    self.assertEqual(workbench.documents.preferences.read()['theme'], 'dark')
+                    with closing(HTTPConnection('127.0.0.1', workbench.server_port, timeout=5)) as conn:
+                        conn.request('GET', '/')
+                        self.assertIn('<title>GAID 单图精修</title>', conn.getresponse().read().decode())
+                        conn.request('POST', '/api/documents', body=image.getvalue(), headers={
+                            'Content-Type': 'application/octet-stream', 'X-GAID-Request': '1',
+                            'X-GAID-Filename': 'example.png',
+                        })
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        opened = json.loads(response.read())
+                    identifier = opened['id']
+                    limit = monotonic() + 8
+                    while monotonic() < limit:
+                        state = workbench.documents.get(identifier)
+                        if state['status'] in ('ready', 'error'):
+                            break
+                        sleep(.02)
+                    self.assertEqual(state['status'], 'ready', state['error'])
+                    with closing(HTTPConnection('127.0.0.1', workbench.server_port, timeout=5)) as conn:
+                        conn.request('GET', f"/api/documents/{identifier}/image?view=labels&revision={state['revision']}")
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        with Image.open(BytesIO(response.read())) as labels:
+                            self.assertEqual(labels.size, (40, 32))
+                    self.assertEqual(fuse.call_args.kwargs['policy']['unknown_resolution'], 'contour-guided')
+                    report_path = workspace / 'cases' / identifier / 'analysis' / 'report.json'
+                    report = json.loads(report_path.read_text(encoding='utf-8'))
+                    self.assertEqual(report['parameters']['policy'], fuse.call_args.kwargs['policy'])
+                    self.assertEqual([item['id'] for item in workbench.documents.recent()], [identifier])
+                finally:
+                    workbench.shutdown()
+                    launch.join(timeout=5)
+
     def test_running_server_keeps_frontend_assets_from_startup(self):
         from gpt_animeimage_denoise.workbench import server as transport
 
@@ -603,6 +675,166 @@ class WorkbenchHTTPTest(unittest.TestCase):
             self.assertNotEqual(state['status'], 'error', state.get('error'))
             sleep(.02)
         self.fail('Document did not finish')
+
+    def test_review_groups_follow_published_semantics_and_current_strength(self):
+        from gpt_animeimage_denoise.editor import MODULES, SelectionEditor
+        from gpt_animeimage_denoise.workbench.session import ImageCandidates
+
+        rgb = np.full((96, 96, 3), (243, 194, 87), np.uint8)
+        alpha = np.full(rgb.shape[:2], 128, np.uint8)
+        alpha[80, 80] = 0
+        labels = np.full(alpha.shape, MODULES['skin'], np.uint8)
+        labels[19:22, 53] = MODULES['outfit']
+        unknown = np.zeros(alpha.shape, bool)
+        unknown[20, [20, 52]] = unknown[80, 80] = True
+        objects = np.zeros_like(unknown)
+        suspected = np.zeros_like(unknown)
+        suspected[20, 21] = True  # The overlay tint equals the source here.
+        editor = SelectionEditor(rgb, alpha, labels, objects, unknown)
+        entered, release = Event(), Event()
+
+        def candidate(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return rgb.astype(np.float32) / 255
+
+        session = SimpleNamespace(editor=editor, icc=None, candidate=candidate, suspected_objects=suspected)
+        source = BytesIO()
+        Image.fromarray(np.dstack((rgb, alpha))).save(source, 'PNG')
+
+        def review(revision):
+            status, body = self.request('GET', route + f'/review-groups?revision={revision}')
+            self.assertEqual(status, 200, body)
+            return json.loads(body)
+
+        def overlay(revision, view='unknown_focus'):
+            status, body = self.request('GET', route + f'/image?view={view}&revision={revision}')
+            self.assertEqual(status, 200, body[:200])
+            with Image.open(BytesIO(body)) as image:
+                return np.array(image)
+
+        def edit(state, *, settings=None, edits=None, cursor=None):
+            patch = {'revision': state['revision'], 'settings': settings or state['settings'],
+                     'edits': state['edits'] if edits is None else edits,
+                     'cursor': state['cursor'] if cursor is None else cursor}
+            self.assertEqual(self.post(route + '/edit', patch)[0], 200)
+            return self.ready(route)
+
+        with patch.object(self.server.documents, 'opener', return_value=session):
+            try:
+                status, body = self.request('POST', '/api/documents', source.getvalue(),
+                                            **{'X-GAID-Request': '1', 'Content-Type': 'application/octet-stream',
+                                               'X-GAID-Filename': 'review.png'})
+                self.assertEqual(status, 200)
+                route = '/api/documents/' + json.loads(body)['id']
+                self.assertTrue(entered.wait(5))
+                state = json.loads(self.request('GET', route)[1])
+                self.assertIsNone(state['b'])
+                self.assertEqual(state['selection_preview']['revision'], 0)
+                initial = review(0)
+                self.assertEqual((initial['revision'], initial['selection_revision']), (0, 0))
+                self.assertEqual((initial['component_count'], initial['group_count'], initial['focus_count']), (2, 2, 2))
+                self.assertEqual(initial['groups'], [
+                    {'id': 1, 'bbox': [20, 20, 21, 21], 'pixels': 1, 'priority': True, 'reasons': ['object_contact']},
+                    {'id': 2, 'bbox': [52, 20, 53, 21], 'pixels': 1, 'priority': True, 'reasons': ['strength_boundary']},
+                ])
+                np.testing.assert_array_equal(overlay(0), overlay(0, 'unknown'))
+                self.assertEqual(self.request('GET', route + '/review-groups')[0], 400)
+            finally:
+                release.set()
+            state = self.ready(route)
+
+            state = edit(state, settings={**state['settings'], 'modules': ['skin', 'outfit']})
+            after = review(state['revision'])
+            self.assertEqual(after['focus_count'], 1)
+            self.assertEqual(after['selection_revision'], 1)
+            self.assertFalse(after['groups'][1]['priority'])
+            pixels = overlay(state['revision'])
+            self.assertEqual(int(pixels[20, 20, 3]), 79)
+            self.assertEqual(int(pixels[20, 52, 3]), 0)
+            self.assertEqual(int(pixels[80, 80, 3]), 0)
+            self.assertEqual(self.request('GET', route + '/review-groups?revision=0')[0], 409)
+            self.assertEqual(self.request('GET', route + '/image?view=unknown_focus&revision=0')[0], 409)
+
+            paint = {'stage': 'parts', 'tool': 'classify', 'module': 'face',
+                     'points': [[20, 20]], 'radius': 2, 'protected_parts': ['skin']}
+            state = edit(state, edits=[paint], cursor=1)
+            payload = review(state['revision'])
+            self.assertEqual((payload['group_count'], payload['focus_count']), (1, 0))
+            status, published_labels = self.request('GET', route + f'/image?view=labels&revision={state["revision"]}')
+            self.assertEqual(status, 200)
+            with Image.open(BytesIO(published_labels)) as image:
+                self.assertEqual(image.getpixel((20, 20)), MODULES['face'])
+                self.assertEqual(image.getpixel((21, 20)), MODULES['skin'])
+            self.assertFalse(overlay(state['revision']).any())
+
+            second_paint = {**paint, 'points': [[52, 20]], 'protected_parts': ['skin', 'outfit']}
+            state = edit(state, edits=[paint, second_paint], cursor=2)
+            empty = review(state['revision'])
+            self.assertEqual((empty['component_count'], empty['group_count'], empty['focus_count'], empty['groups']),
+                             (0, 0, 0, []))
+            self.assertFalse(overlay(state['revision']).any())
+
+            state = edit(state, cursor=0)
+            self.assertEqual(review(state['revision'])['groups'], after['groups'])
+            brush = {'stage': 'range', 'tool': 'include', 'points': [[20, 20]], 'radius': 2}
+            state = edit(state, edits=[brush], cursor=1)
+            self.assertEqual(state['edit_feedback']['skipped_unknown_pixels'], 1)
+            confirm = {'stage': 'range', 'tool': 'resolve_unknown'}
+            state = edit(state, edits=[brush, confirm], cursor=2)
+            self.assertEqual(review(state['revision'])['groups'], after['groups'])
+            np.testing.assert_array_equal(overlay(state['revision']), pixels)
+
+            with patch.object(ImageCandidates, 'candidate', side_effect=candidate):
+                status, whole = self.post(route + '/profile', {'revision': state['revision'], 'profile': 'whole'})
+                self.assertEqual(status, 200)
+                revision = whole['revision']
+                self.assertEqual(self.request('GET', route + f'/review-groups?revision={revision}')[0], 404)
+                self.assertEqual(self.request('GET', route + f'/image?view=unknown_focus&revision={revision}')[0], 404)
+                self.ready(route)
+
+    def test_review_groups_reject_stale_requests_after_unlocked_computation(self):
+        from gpt_animeimage_denoise import review_groups
+        from gpt_animeimage_denoise.editor import SelectionEditor
+
+        rgb = np.full((32, 32, 3), 150, np.uint8)
+        labels = np.ones(rgb.shape[:2], np.uint8)
+        unknown = np.zeros(labels.shape, bool)
+        unknown[10, 10] = True
+        editor = SelectionEditor(rgb, None, labels, np.zeros_like(unknown), unknown)
+        session = SimpleNamespace(editor=editor, icc=None, candidate=Mock(return_value=rgb.astype(np.float32) / 255))
+        source = BytesIO()
+        Image.fromarray(rgb).save(source, 'PNG')
+        entered, release = Event(), Event()
+        replies = Queue()
+        calculate = review_groups.build_review_groups
+
+        def wait_for_edit(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return calculate(*args, **kwargs)
+
+        with patch.object(self.server.documents, 'opener', return_value=session):
+            status, body = self.request('POST', '/api/documents', source.getvalue(),
+                                        **{'X-GAID-Request': '1', 'Content-Type': 'application/octet-stream',
+                                           'X-GAID-Filename': 'review-race.png'})
+            self.assertEqual(status, 200)
+            route = '/api/documents/' + json.loads(body)['id']
+            state = self.ready(route)
+            with patch.object(review_groups, 'build_review_groups', side_effect=wait_for_edit):
+                task = Thread(target=lambda: replies.put(self.request('GET', route + '/review-groups?revision=0')),
+                              daemon=True)
+                task.start()
+                try:
+                    self.assertTrue(entered.wait(5))
+                    self.assertEqual(self.post(route + '/edit', {'revision': 0, 'edits': [], 'cursor': 0,
+                        'settings': {**state['settings'], 'strength': .4}})[0], 200)
+                    self.ready(route)
+                finally:
+                    release.set()
+                    task.join(5)
+                self.assertEqual(replies.get(timeout=1)[0], 409)
+            self.assertEqual(self.request('GET', route + '/review-groups?revision=1')[0], 200)
 
     def test_sam_object_endpoints_preview_then_commit_only_confirmed_mask(self):
         from gpt_animeimage_denoise.editor import SelectionEditor
